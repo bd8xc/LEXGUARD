@@ -46,7 +46,7 @@ The CLI remains available and prints the same progress events. It asks for a con
 
 ## Synthetic COI demo
 
-The separate demo command seeds the configured Neo4j database with 100 fictional companies, 50 fictional people, 123 relationships, and LOW/MEDIUM/HIGH trigger edges. Company names are like `Alpha Org`; person names are like `Anurag Demo`. It then runs one COI example at each severity. Every row is labeled `SYNTHETIC DEMO ONLY`; rerunning replaces the fixture and removes orphaned nodes from the earlier generic fixture.
+The separate demo command seeds the configured Neo4j database with 102 fictional companies, 52 fictional people, 127 relationships, and LOW/MEDIUM/HIGH trigger edges. Company names are like `Alpha Org`; person names are like `Anurag Demo`. It also seeds `Asterion Data Systems Private Limited`, `Blackthorn Strategic Services Private Limited`, `Rohan Mehta`, and `Kavya Mehta` as an explicitly synthetic HIGH COI example. It then runs a COI example at each severity. Every row is labeled `SYNTHETIC DEMO ONLY`; rerunning replaces the fixture and removes orphaned nodes from the earlier generic fixture.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agents.coi.demo
@@ -54,7 +54,7 @@ The separate demo command seeds the configured Neo4j database with 100 fictional
 
 The integrated contract runner can search these demo relationships when the entered parties match the seeded companies. `Alpha Org` and `Alpha Labs` share a synthetic director and demonstrate a LOW conflict. Its COI result comes from the existing graph; no relationships are extracted from the submitted contract.
 
-Reports are written to `agents\cr\outputs\` as separate JSON and PDF files. CL-detected sensitive values are masked in exported evidence. The `review_required` field remains true; agent scores are not combined. LE's model was trained using synthetic labels, so its score is not a calibrated real-world litigation probability.
+Reports are written to `agents\cr\outputs\` as separate JSON and PDF files. CL findings show the values detected by that agent; matching values are still masked in shared evidence from other agents. The `review_required` field remains true; agent scores are not combined. LE's model was trained using synthetic labels, so its score is not a calibrated real-world litigation probability.
 
 ## Runtime behavior
 

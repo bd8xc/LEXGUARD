@@ -431,8 +431,13 @@ def _run_coi(doc_id: str, operator_input: dict[str, Any]) -> dict[str, Any]:
 def _run_le(operator_input: dict[str, Any], coi: dict[str, Any]) -> dict[str, Any]:
     report = coi.get("report") or {}
     conflict_flag = report.get("conflict_flag")
-    if coi.get("status") != "complete" or conflict_flag not in (0, 1):
-        return {"status": "skipped", "reason": "LE requires a complete COI analysis with a known conflict flag."}
+    coi_status = coi.get("status")
+    # Unknown parties produce no graph path and an explicit flag of 0.  Keep
+    # the COI status unknown for review purposes, but do not block LE when the
+    # flag is known to be zero.  Incomplete/unavailable graph runs remain
+    # ineligible because they do not establish a safe zero.
+    if (coi_status != "complete" and not (coi_status == "unknown" and conflict_flag == 0)) or conflict_flag not in (0, 1):
+        return {"status": "skipped", "reason": "LE requires a complete COI analysis or an unresolved-party no-path result with a known conflict flag."}
     features = operator_input.get("le_features") or {}
     missing = [name for name in LE_FEATURES if features.get(name) is None]
     deviation = operator_input.get("clause_deviation_score")
@@ -512,11 +517,10 @@ def analyze_contract(
     le = _run_le(operator_input, coi)
     _emit_progress(progress_callback, stage="le", message=f"[LE] Analysis {le.get('status', 'unknown')}.", percent=92)
 
-    # Keep shared text out of the saved JSON. CR's optional evidence snippets
-    # and every agent's evidence strings are masked before export.
+    # Keep shared contract text out of the saved JSON. CL's direct detections
+    # retain their values; shared evidence in other agent results is masked.
     cr_export = _mask_tree({**cr, "clauses": [{k: v for k, v in row.items() if k not in {"text", "excerpt"}}
                                                   for row in cr.get("clauses", [])]}, replacements)
-    cl = _mask_tree(cl, replacements)
     coi = _mask_tree(coi, replacements)
     le = _mask_tree(le, replacements)
     statuses = {"CR": cr.get("status"), "CL": cl.get("status"), "COI": coi.get("status"), "LE": le.get("status")}

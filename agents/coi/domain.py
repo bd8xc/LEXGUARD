@@ -55,6 +55,7 @@ class Edge(BaseModel):
     doc_id: str
     clause_id: str
     evidence: str = ""
+    severity: str = "NONE"
     verified: bool = False
     valid_from: str | None = None
     valid_until: str | None = None
@@ -73,7 +74,16 @@ class ConflictReport(BaseModel):
 
     @property
     def conflict_flag(self) -> int | None:
-        return int(self.conflict_detected) if self.status == "complete" else None
+        # An unresolved party is different from a graph/query failure.  When
+        # neither party can be resolved and no conflict finding exists, the
+        # graph has no path to report, so downstream models can safely consume
+        # an explicit no-conflict flag while the report remains ``unknown``
+        # (and therefore still requires human review).
+        if self.status == "complete":
+            return int(self.conflict_detected)
+        if self.status == "unknown" and not self.conflict_detected and self.unresolved_entities:
+            return 0
+        return None
 
     def to_dict(self) -> dict:
         return {**self.model_dump(), "conflict_flag": self.conflict_flag}

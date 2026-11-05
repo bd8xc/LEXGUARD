@@ -19,6 +19,7 @@ from agents.contract_coordinator import (
     LE_FEATURES, _mask_tree, _run_cl, _run_coi, _run_cr, _run_le,
     load_contract_runtime,
 )
+from agents.coi.domain import ENTITY_RELATIONSHIPS, TRIGGERS
 from backend.jobs import ContractJobManager
 from ingestion_pipeline.document_input import extract_text
 from ingestion_pipeline.ldi.chunking.clause_splitter import split_clauses
@@ -76,6 +77,22 @@ class Parties(BaseModel):
 class LitigationParties(Parties):
     le_features: dict[str, float] = Field(default_factory=dict)
     clause_deviation_score: float | None = None
+
+
+class RelationshipRequest(BaseModel):
+    source_entity: str = Field(min_length=1, max_length=200)
+    target_entity: str = Field(min_length=1, max_length=200)
+    relationship_type: str = Field(min_length=1, max_length=64)
+    severity: str = Field(min_length=1, max_length=10)
+    evidence: str = Field(default="", max_length=2000)
+    verified: bool = False
+
+
+class GraphPreviewRequest(BaseModel):
+    entities: list[str] = Field(min_length=1, max_length=13)
+    max_hops: int = Field(default=2, ge=1, le=3)
+    max_nodes: int = Field(default=100, ge=1, le=200)
+    max_edges: int = Field(default=200, ge=1, le=500)
 
 
 class ContractText(BaseModel):
@@ -298,6 +315,51 @@ def check_conflicts(request: Parties) -> dict:
     return _run_coi(f"specialist-{uuid4().hex}", inputs)
 
 
+@app.post("/api/tools/relationships")
+def add_relationship(request: RelationshipRequest) -> dict:
+    kind = request.relationship_type.strip().upper()
+    severity = request.severity.strip().upper()
+    if kind in TRIGGERS and severity != TRIGGERS[kind]:
+        raise HTTPException(422, f"{kind} is configured as {TRIGGERS[kind]} severity.")
+    if kind not in ENTITY_RELATIONSHIPS and not kind.startswith("CUSTOM_"):
+        raise HTTPException(422, "Choose a built-in relationship or use a CUSTOM_ relationship type.")
+    if kind not in TRIGGERS and severity not in {"LOW", "MEDIUM", "HIGH", "NONE"}:
+        raise HTTPException(422, "Severity must be LOW, MEDIUM, HIGH, or NONE.")
+    try:
+        from agents.coi.graph_manager import close_graph, get_graph
+        graph = get_graph()
+        result = graph.add_relationship(request.source_entity, request.target_entity, kind,
+                                        severity, request.evidence, request.verified)
+        return result
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, f"COI graph write unavailable ({type(exc).__name__}).") from exc
+    finally:
+        try:
+            close_graph()
+        except Exception:
+            pass
+
+
+@app.post("/api/tools/graph")
+def graph_preview(request: GraphPreviewRequest) -> dict:
+    try:
+        from agents.coi.graph_manager import close_graph, get_graph
+        graph = get_graph()
+        return graph.neighborhood(request.entities, max_hops=request.max_hops,
+                                  max_nodes=request.max_nodes, max_edges=request.max_edges)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(503, f"COI graph preview unavailable ({type(exc).__name__}).") from exc
+    finally:
+        try:
+            close_graph()
+        except Exception:
+            pass
+
+
 @app.post("/api/tools/litigation")
 def check_litigation(request: LitigationParties) -> dict:
     inputs = operator_input(request.client_entity, request.counterparty_entity,
@@ -326,8 +388,8 @@ def check_clauses(request: ContractText) -> dict:
 @app.post("/api/tools/confidentiality")
 def check_confidentiality(request: ContractText) -> dict:
     clauses = clauses_from_text(request.contract_text)
-    result, replacements = _run_cl(f"specialist-{uuid4().hex}", clauses)
-    return _mask_tree(result, replacements)
+    result, _replacements = _run_cl(f"specialist-{uuid4().hex}", clauses)
+    return result
 
 
 @app.get("/{page_path:path}", include_in_schema=False)

@@ -292,6 +292,17 @@ body[data-page=review] .process-illustration{
 .process-coordinate{bottom:9px;right:11px;z-index:3;font-size:8px}
 
 /* COI workspace: a graph whose nodes and edges share the same coordinates. */
+.manual-relationship { margin-top: 1.25rem; border-top: 1px solid var(--line, rgba(255,255,255,.14)); padding-top: 1rem; }
+.manual-relationship summary { cursor: pointer; font-weight: 600; }
+.manual-relationship .field-help, .form-message { color: var(--muted, #aaa); font-size: .82rem; }
+.manual-relationship textarea { width: 100%; resize: vertical; }
+.graph-preview { margin-top: 1.5rem; }
+.graph-preview-content { min-height: 180px; overflow: auto; }
+.graph-preview-content svg { display: block; width: 100%; min-width: 640px; height: 420px; background: rgba(0,0,0,.12); border: 1px solid var(--line, rgba(255,255,255,.14)); border-radius: 12px; }
+.graph-edge { stroke: #a89bc6; stroke-width: 2; opacity: .8; }
+.graph-edge-label { fill: currentColor; font-size: 10px; text-anchor: middle; }
+.graph-node { fill: #d5b8ef; stroke: #fff; stroke-width: 2; }
+.graph-node-label { fill: currentColor; font-size: 12px; }
 .workspace-tile .graph-art{
   background:radial-gradient(circle at 50% 46%,#d8c6f02a,transparent 62%),var(--bg);
 }
@@ -495,3 +506,28 @@ body[data-page=results] .state-caption{max-width:230px;margin-top:16px;color:var
 .choice-button:hover span{border-color:var(--accent)}
 .field .choice-button input:checked+span{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--bg));color:var(--text)}
 .field .choice-button input:focus-visible+span{outline:2px solid var(--focus);outline-offset:2px}
+.agent-report .coi-findings{margin-top:17px;border-top:1px solid var(--line);padding-top:13px}
+.agent-report .coi-findings>summary,.agent-report .coi-evidence>summary{cursor:pointer;color:var(--accent);font-size:12px;font-weight:700}
+.coi-finding-list{display:grid;gap:0;margin-top:8px}
+.coi-finding{padding:14px 0;border-bottom:1px solid var(--line)}
+.coi-finding-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.coi-verification,.coi-finding-index{color:var(--muted);font-size:11px}
+.coi-finding-index{margin-left:auto;font-variant-numeric:tabular-nums}
+.coi-path{margin:8px 0 0!important;color:var(--text)!important;font-size:14px!important;line-height:1.65;overflow-wrap:anywhere}
+.coi-evidence{margin-top:12px!important;padding-top:10px!important}
+.agent-report .coi-evidence>summary{font-size:11px;color:var(--muted)}
+.coi-evidence-list{margin-top:10px}
+.coi-evidence-record{padding:12px;background:var(--bg);border:1px solid var(--line)}
+.coi-evidence-provenance{margin:0 0 7px!important;color:var(--muted)!important;font-size:10px!important;font-variant-numeric:tabular-nums}
+.coi-evidence-text{margin:0!important;color:var(--text)!important;font-size:12px!important;line-height:1.7;overflow-wrap:anywhere}
+.agent-report .cl-findings{margin-top:17px;border-top:1px solid var(--line);padding-top:13px}
+.agent-report .cl-findings>summary{cursor:pointer;color:var(--accent);font-size:12px;font-weight:700}
+.cl-table-wrap{max-width:100%;margin-top:10px;overflow-x:auto;border:1px solid var(--line)}
+.cl-findings-table{width:100%;min-width:760px;border-collapse:collapse;text-align:left}
+.cl-findings-table th{padding:10px 12px;background:var(--bg);color:var(--muted);font-size:10px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}
+.cl-findings-table td{padding:12px;border-top:1px solid var(--line);color:var(--text);font-size:12px;vertical-align:top}
+.cl-findings-table tbody tr:hover{background:color-mix(in srgb,var(--surface2) 55%,transparent)}
+.cl-table-type{font-weight:700;white-space:nowrap}
+.risk-tag.critical{color:var(--danger)}
+.risk-tag.context_dependent{color:var(--muted)}
+.cl-table-value{min-width:170px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;letter-spacing:.025em}
