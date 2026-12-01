@@ -44,6 +44,15 @@ def api():
                 self.end_headers()
             elif state.mode == "disconnect":
                 self.close_connection = True
+            elif state.mode == "drip_headers":
+                self.wfile.write(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nX-Slow: ")
+                try:
+                    for _ in range(65):
+                        self.wfile.write(b"a")
+                        time.sleep(0.02)
+                    self.wfile.write(b'\r\n\r\n{"job_id":"job-1"}')
+                except OSError:
+                    pass
             else:
                 self.send(202, {"job_id": "job-1", "status": "queued"})
 
@@ -202,3 +211,87 @@ def test_cli_dry_run_and_validation(api, tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         main([*args, "--base-url", f"http://user:{PRIVATE}@localhost"])
     assert exc.value.code == 2 and PRIVATE not in capsys.readouterr().err
+
+
+def test_dripping_http_headers_obey_total_deadline(api):
+    from lexguard_bench.http_client import BenchmarkHTTPError, submit_text
+
+    api.mode = "drip_headers"
+    start = time.perf_counter()
+    with pytest.raises(BenchmarkHTTPError) as exc:
+        submit_text(api.url, {"contract_text": PRIVATE}, 0.2)
+    assert exc.value.category == "timeout"
+    assert time.perf_counter() - start < 0.6
+
+
+@pytest.mark.parametrize("mode", ["timeout", "drip_headers"])
+def test_unresolved_warmup_stops_batch_and_exports_attempt(api, tmp_path, capsys, mode):
+    from lexguard_bench.runner import run_profile
+
+    api.mode = mode
+    cases, profiles = load_manifest(MANIFEST)
+    row, = run_profile(replace(profiles[0], base_url=api.url), cases, 2, 1, tmp_path, 0.2)
+    assert row.warmup and row.failure_category == "timeout"
+    assert api.requests.count("/api/contracts/text") == 1
+    assert ("/api/jobs/job-1" in api.requests) == (mode == "timeout")
+    raw = json.loads((tmp_path / "raw.json").read_text(encoding="utf-8"))
+    assert raw["metadata"]["stop_reason"] == "unresolved_warmup_timeout"
+    assert raw["observations"] == [json.loads(row.to_json())]
+    assert len(list(csv.DictReader((tmp_path / "observations.csv").read_text().splitlines()))) == 1
+    assert "Stopped" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arguments", [
+    [f"http://user:{PRIVATE}@localhost"],
+    ["run", "--repeats", f"http://user:{PRIVATE}@localhost"],
+    ["run", "--warmups", PRIVATE],
+    ["run", "--timeout", PRIVATE],
+    ["run", "--base-url", f"--{PRIVATE}"],
+])
+def test_parser_does_not_echo_bad_arguments(capsys, arguments):
+    from lexguard_bench.cli import main
+
+    with pytest.raises(SystemExit) as err:
+        main(arguments)
+    assert err.value.code == 2
+    captured = capsys.readouterr()
+    assert PRIVATE not in captured.err + captured.out
+
+
+def test_cli_does_not_echo_manifest_controlled_values(tmp_path, capsys):
+    from lexguard_bench.cli import main
+
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    (tmp_path / "short.txt").write_text("Too short", encoding="utf-8")
+    manifest["cases"] = [{**manifest["cases"][0], "case_id": PRIVATE, "path": "short.txt"}]
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SystemExit) as err:
+        main(["run", "--base-url", "http://localhost", "--profile", "groq", "--manifest",
+              str(manifest_path), "--output", str(tmp_path / "out"), "--dry-run"])
+    assert err.value.code == 2
+    assert PRIVATE not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("machine", "expected"), [("AMD64", "x86_64"), (PRIVATE, "not detected")])
+def test_windows_cpu_fallback_does_not_copy_environment(monkeypatch, machine, expected):
+    from lexguard_bench import runner
+
+    monkeypatch.setenv("PROCESSOR_IDENTIFIER", PRIVATE)
+    monkeypatch.setattr(runner.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(runner.platform, "processor", lambda: runner.os.environ["PROCESSOR_IDENTIFIER"])
+    monkeypatch.setattr(runner.platform, "machine", lambda: machine)
+    monkeypatch.setattr(runner, "_gpu_metadata", lambda: ("not detected", "not detected"))
+    assert runner._hardware()["cpu"] == expected
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_runner_rejects_unsupported_profile_before_any_io(api, tmp_path, dry_run):
+    from lexguard_bench.runner import run_profile
+
+    cases, profiles = load_manifest(MANIFEST)
+    output = tmp_path / "unexpected"
+    profile = replace(profiles[0], name="custom-profile", base_url=api.url)
+    with pytest.raises(ValueError, match="profile must be"):
+        run_profile(profile, cases, 1, 0, output, 1, dry_run=dry_run)
+    assert not api.requests and not output.exists()

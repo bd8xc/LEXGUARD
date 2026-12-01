@@ -23,7 +23,15 @@ _AGENTS = ("cr", "cl", "coi", "le")
 _PRIMARY_STAGES = {"extract", "segment", "report", *_AGENTS}
 _STAGES = _PRIMARY_STAGES | {"rag", "llm", "total"}
 _PROVIDERS = {"ollama-cpu": "ollama", "ollama-gpu": "ollama", "groq": "groq"}
+SUPPORTED_PROFILES = tuple(_PROVIDERS)
+PROFILE_ERROR = "profile must be ollama-cpu, ollama-gpu, or groq"
 _UNDETECTED = "not detected"
+_ARCHITECTURES = {
+    "amd64": "x86_64", "x64": "x86_64", "x86_64": "x86_64",
+    "i386": "x86", "i686": "x86", "x86": "x86",
+    "arm64": "arm64", "aarch64": "arm64", "armv7l": "armv7l",
+    "ppc64le": "ppc64le", "riscv64": "riscv64", "s390x": "s390x",
+}
 
 
 def _hardware_label(value: str | None) -> str | None:
@@ -65,8 +73,11 @@ def _gpu_metadata() -> tuple[list[str] | str, str]:
 
 def _hardware() -> dict[str, object]:
     gpu, cuda = _gpu_metadata()
+    # Python's Windows processor fallback can return PROCESSOR_IDENTIFIER verbatim.
+    architecture = _ARCHITECTURES.get(platform.machine().lower(), _UNDETECTED)
+    processor = None if platform.system() == "Windows" else _hardware_label(platform.processor())
     return {
-        "cpu": _hardware_label(platform.processor()) or _hardware_label(platform.machine()) or _UNDETECTED,
+        "cpu": processor or architecture,
         "logical_cpus": os.cpu_count(),
         "ram_bytes": _ram_bytes(),
         "gpu": gpu,
@@ -165,6 +176,8 @@ def run_profile(
     output_dir: Path, timeout_s: float, dry_run: bool = False,
 ) -> list[Observation]:
     """Submit each corpus pass in order, with all warm-ups before measurement."""
+    if profile.name not in _PROVIDERS:
+        raise ValueError(PROFILE_ERROR)
     if type(repeats) is not int or repeats < 1 or type(warmups) is not int or warmups < 0:
         raise ValueError("repeats must be positive and warm-ups must be non-negative integers")
     _deadline(timeout_s)  # Validate timing options before I/O, including for dry runs.
@@ -177,11 +190,12 @@ def run_profile(
         "api_host": sanitize_api_host(profile.base_url),
         "platform": platform.system().lower(),
         "python_version": platform.python_version(),
-        "provider": _PROVIDERS.get(profile.name),
+        "provider": _PROVIDERS[profile.name],
     }
     hardware = _hardware()
     rows = []
     total = len(cases) * (warmups + repeats)
+    stop_reason = None
     for pass_index in range(warmups + repeats):
         warmup = pass_index < warmups
         repetition = pass_index + 1 if warmup else pass_index - warmups + 1
@@ -206,6 +220,12 @@ def run_profile(
                 },
             ))
             print(f"  {failure or 'complete'}", flush=True)
+            if warmup and failure == "timeout":
+                stop_reason = "unresolved_warmup_timeout"
+                print("Stopped after a warm-up timeout. The job may still be running on the server.", flush=True)
+                break
+        if stop_reason:
+            break
 
     missing_counts = {stage: sum(stage not in row.stage_ms for row in rows) for stage in sorted(_PRIMARY_STAGES)}
     timing_status = "unavailable"
@@ -215,6 +235,6 @@ def run_profile(
     _export(output_dir, rows, {
         **safe_metadata, "hardware": hardware,
         "run_id": run_id, "profile": profile.name, "repeats": repeats, "warmups": warmups,
-        "server_timings": timing_status, "missing_stage_counts": missing_counts,
+        "server_timings": timing_status, "missing_stage_counts": missing_counts, "stop_reason": stop_reason,
     })
     return rows
