@@ -36,6 +36,10 @@ def _ratio(numerator: int | float, denominator: int | float) -> float | None:
     return numerator / denominator if denominator else None
 
 
+def _is_timing_sample(row: Observation) -> bool:
+    return row.completed and not row.warmup
+
+
 def _metrics(observations: Sequence[Observation]) -> dict:
     totals = []
     input_chars = clause_count = 0
@@ -52,7 +56,7 @@ def _metrics(observations: Sequence[Observation]) -> dict:
                 unavailable[agent] += 1
         if not row.completed:
             failures[row.failure_category or "unknown"] += 1
-        if row.warmup or not row.completed:
+        if not _is_timing_sample(row):
             continue
 
         # Completed observations always have a duration under the schema.
@@ -104,6 +108,8 @@ def _bands(
     rows: Sequence[Observation],
     limits: tuple[int, ...],
     size: Callable[[Observation], int | None],
+    *,
+    timed_bounds: bool = False,
 ) -> list[dict]:
     groups = defaultdict(list)
     for row in rows:
@@ -111,17 +117,22 @@ def _bands(
         if value is not None:
             groups[bisect_left(limits, value)].append((value, row))
 
-    return [
-        {
-            "lower_bound": limits[index - 1] + 1 if index else 0,
-            "upper_bound": limits[index] if index < len(limits) else None,
-            "observed_min": min(value for value, _ in group),
-            "observed_max": max(value for value, _ in group),
-            "case_ids": sorted({row.case_id for _, row in group}),
-            "metrics": _metrics([row for _, row in group]),
-        }
-        for index, group in sorted(groups.items())
-    ]
+    bands = []
+    for index, group in sorted(groups.items()):
+        samples = group
+        if timed_bounds:
+            samples = [(value, row) for value, row in group if _is_timing_sample(row)]
+        bands.append(
+            {
+                "lower_bound": limits[index - 1] + 1 if index else 0,
+                "upper_bound": limits[index] if index < len(limits) else None,
+                "observed_min": min((value for value, _ in samples), default=None),
+                "observed_max": max((value for value, _ in samples), default=None),
+                "case_ids": sorted({row.case_id for _, row in samples}),
+                "metrics": _metrics([row for _, row in group]),
+            },
+        )
+    return bands
 
 
 def _profiles(observations: Sequence[Observation]) -> dict[str, list[Observation]]:
@@ -172,16 +183,16 @@ def working_range(
 ) -> dict[str, object]:
     """Pick each profile's largest observed character band with 100% completion.
 
-    Completion includes all attempts. Each qualifying band must have a p95
-    from completed non-warm-up attempts at or below the supplied limit, when
-    set. The result describes observed bands independently.
+    Completion includes all attempts. The p95, observed bounds and case IDs
+    use completed non-warm-up attempts. Each qualifying band must have a
+    p95 at or below the supplied limit, when set.
     """
     if max_p95_ms is not None and (not isfinite(max_p95_ms) or max_p95_ms < 0):
         raise ValueError("max_p95_ms must be finite and non-negative")
 
     profiles = {}
     for profile, rows in sorted(_profiles(observations).items()):
-        bands = _bands(rows, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars)
+        bands = _bands(rows, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars, timed_bounds=True)
         chosen = None
         for band in reversed(bands):
             metrics = band["metrics"]

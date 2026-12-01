@@ -179,12 +179,28 @@ def test_working_range_selects_largest_eligible_band_per_profile():
     assert result["status"] == "ok"
     profiles = result["profiles"]
     assert profiles["cpu"]["band"]["upper_bound"] == 5000
-    assert profiles["cpu"]["band"]["observed_max"] == 5000
+    assert profiles["cpu"]["band"]["observed_max"] == 3000
     assert profiles["cpu"]["band"]["metrics"]["total_ms"]["p95"] == 1500
     assert profiles["gpu"]["band"]["upper_bound"] == 20_000
     assert profiles["groq"] == {"status": "insufficient_data", "band": None}
     assert working_range(rows)["profiles"]["cpu"]["band"]["upper_bound"] is None
     assert working_range(rows, max_p95_ms=399)["status"] == "insufficient_data"
+
+
+def test_working_range_bounds_and_case_ids_use_only_timed_samples():
+    rows = [
+        observation(case_id="warmup-low", input_chars=1100, warmup=True, total_ms=8000),
+        observation(case_id="warmup-high", input_chars=4900, warmup=True, total_ms=9000),
+        observation(case_id="alpha", input_chars=2500),
+        observation(case_id="beta", input_chars=3000),
+        observation(case_id="alpha", input_chars=2500),
+    ]
+    band = working_range(rows, max_p95_ms=1000)["profiles"]["cpu"]["band"]
+    assert (band["lower_bound"], band["upper_bound"]) == (1001, 5000)
+    assert (band["observed_min"], band["observed_max"]) == (2500, 3000)
+    assert band["case_ids"] == ["alpha", "beta"]
+    assert band["metrics"]["attempted"] == band["metrics"]["completed"] == 5
+    assert band["metrics"]["timing_samples"] == 3
 
 
 def test_later_failed_warmup_counts_in_reliability_and_working_range():
