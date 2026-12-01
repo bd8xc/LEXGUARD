@@ -1,0 +1,22 @@
+Synthetic benchmark agreement between Asterion Data Systems Private Limited and Blackthorn Strategic Services Private Limited. The parties previously disputed a fictional delivery milestone.
+
+1. Services and acceptance
+Blackthorn shall migrate the demonstration ledger, deliver a reconciliation export and train the Asterion operations team. Asterion shall review each monthly delivery against the agreed checklist within fifteen business days and shall list any deficiencies in a written notice. Blackthorn shall address the listed deficiencies before acceptance of the delivery.
+
+2. Fees and change control
+The total fees are USD 720,000. Asterion shall pay in monthly instalments after accepting the corresponding delivery. Any change to the migration scope, delivery dates or price requires a signed change order identifying the affected milestones and the incremental fee.
+
+3. Confidential information
+Each party shall protect the other's confidential information, including source code, internal pricing models and unpublished product roadmaps. Access is limited to assigned personnel who need the information to perform this agreement. Each party shall report an unauthorized disclosure within one business day and take reasonable steps to contain it.
+
+4. Data handling
+Blackthorn may process synthetic transaction records only for migration and reconciliation. It shall restrict exports to the designated project folder and keep a record of personnel access. Within thirty days after the final export is accepted, Blackthorn shall delete working copies and give Asterion written confirmation.
+
+5. Indemnity and limitation of liability
+Blackthorn shall indemnify Asterion against third-party intellectual property claims arising from the delivered migration scripts. Asterion shall promptly notify Blackthorn of any claim and permit it to control the defense. Aggregate liability is capped at fifty percent of the fees under this agreement.
+
+6. Term and renewal
+The initial term is twelve months. The agreement renews for a further twelve months unless either party gives written notice at least sixty days before expiry. On termination, Blackthorn shall deliver the remaining reconciliation files and assist with the handover for up to ten business days.
+
+7. Dispute resolution
+The parties shall refer disputes to their project leads before commencing formal proceedings. Indian law governs the agreement. The parties shall agree the venue and procedure for any unresolved dispute in writing during escalation.
