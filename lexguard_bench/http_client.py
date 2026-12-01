@@ -1,6 +1,7 @@
 """Standard-library HTTP transport for the public LexGuard job API."""
 
 import http.client
+import io
 import json
 import re
 import socket
@@ -20,6 +21,12 @@ _EVENT_LIMIT_BYTES = 4 * 1024 * 1024
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TIMEOUT_MESSAGE = "LexGuard exceeded the per-job timeout."
 _Decoded = TypeVar("_Decoded")
+_JSON_CHUNK = 8 * 1024
+_JSON_WHITESPACE = re.compile(r"[ \t\n\r]*")
+_JSON_STRING_RUN = re.compile(r'[^"\\\x00-\x1f]*')
+_JSON_NUMBER_RUN = re.compile(r"[-+0-9.eE]+")
+_SURROGATE_PAIR = re.compile(r"\\u[dD][89a-bA-B][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}")
+_JSON_LITERALS = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 
 
 class BenchmarkHTTPError(Exception):
@@ -113,7 +120,7 @@ def _read_response(connection: _DeadlineConnection, path: str, content_type: str
 
 
 def _request(url: str, deadline: float, limit: int, content_type: str,
-             decode: Callable[[bytes], _Decoded], body: bytes | None = None) -> _Decoded:
+             decode: Callable[[bytes, float], _Decoded], body: bytes | None = None) -> _Decoded:
     target = urlsplit(url)
     connection_type = _DeadlineHTTPSConnection if target.scheme == "https" else _DeadlineConnection
     # An explicit port prevents http.client from splitting an IPv6 literal on a colon.
@@ -131,7 +138,7 @@ def _request(url: str, deadline: float, limit: int, content_type: str,
                 raise BenchmarkHTTPError("network_error", "Could not communicate with the LexGuard API.") from None
             raw = _read_response(connection, target.path, content_type, limit, body)
             _remaining(deadline)
-            decoded = decode(raw)
+            decoded = decode(raw, deadline)
             _remaining(deadline)
             response.set_result(decoded)
         except Exception as exc:
@@ -155,9 +162,111 @@ def _request(url: str, deadline: float, limit: int, content_type: str,
     return decoded
 
 
-def _decode_json(data: bytes) -> dict[str, object]:
+class _LargeJSON:
+    """Parse containers incrementally while bounding work delegated to the native decoder."""
+
+    def __init__(self, text: str, deadline: float):
+        self.text = text
+        self.deadline = deadline
+        self.end = len(text)
+
+    def _space(self, index: int) -> int:
+        while index < self.end:
+            _remaining(self.deadline)
+            limit = min(index + _JSON_CHUNK, self.end)
+            index = _JSON_WHITESPACE.match(self.text, index, limit).end()
+            if index < limit:
+                break
+        return index
+
+    def _string(self, index: int) -> tuple[str, int]:
+        chunks = []
+        pieces = []
+        while index < self.end:
+            _remaining(self.deadline)
+            limit = min(index + _JSON_CHUNK, self.end)
+            end = _JSON_STRING_RUN.match(self.text, index, limit).end()
+            if end > index:
+                pieces.append(self.text[index:end])
+            index = end
+            if index < limit:
+                char = self.text[index]
+                if char == '"':
+                    chunks.append("".join(pieces))
+                    return "".join(chunks), index + 1
+                if char != "\\":
+                    break
+                pair = _SURROGATE_PAIR.match(self.text, index)
+                end = pair.end() if pair else index + (6 if self.text[index + 1:index + 2] == "u" else 2)
+                pieces.append(json.loads('"' + self.text[index:end] + '"'))
+                index = end
+            if len(pieces) >= 256:
+                chunks.append("".join(pieces))
+                pieces.clear()
+        raise ValueError("Invalid JSON string.")
+
+    def _container(self, index: int, mapping: bool) -> tuple[object, int]:
+        closing = "}" if mapping else "]"
+        values = {} if mapping else []
+        index = self._space(index)
+        if self.text[index:index + 1] == closing:
+            return values, index + 1
+        while index < self.end:
+            if mapping:
+                if self.text[index:index + 1] != '"':
+                    break
+                key, index = self._string(index + 1)
+                index = self._space(index)
+                if self.text[index:index + 1] != ":":
+                    break
+                value, index = self._value(self._space(index + 1))
+                values[key] = value
+            else:
+                value, index = self._value(index)
+                values.append(value)
+            index = self._space(index)
+            delimiter = self.text[index:index + 1]
+            if delimiter == closing:
+                return values, index + 1
+            if delimiter != ",":
+                break
+            index = self._space(index + 1)
+        raise ValueError("Invalid JSON container.")
+
+    def _value(self, index: int) -> tuple[object, int]:
+        _remaining(self.deadline)
+        char = self.text[index:index + 1]
+        if char == '"':
+            return self._string(index + 1)
+        if char in ("{", "["):
+            return self._container(index + 1, char == "{")
+        for literal in _JSON_LITERALS:
+            if self.text.startswith(literal, index):
+                return json.loads(literal), index + len(literal)
+        limit = min(index + _JSON_CHUNK, self.end)
+        number = _JSON_NUMBER_RUN.match(self.text, index, limit)
+        if number and (number.end() < limit or limit == self.end):
+            return json.loads(number[0]), number.end()
+        raise ValueError("Invalid or oversized JSON scalar.")
+
+    def parse(self) -> object:
+        value, index = self._value(self._space(0))
+        if self._space(index) != self.end:
+            raise ValueError("Unexpected extra JSON data.")
+        return value
+
+
+def _loads(data: bytes | str, deadline: float) -> object:
+    if len(data) <= _JSON_CHUNK:
+        return json.loads(data)
+    if isinstance(data, bytes):
+        data = data.decode(json.detect_encoding(data), errors="surrogatepass")
+    return _LargeJSON(data, deadline).parse()
+
+
+def _decode_json(data: bytes, deadline: float) -> dict[str, object]:
     try:
-        decoded = json.loads(data)
+        decoded = _loads(data, deadline)
     except (ValueError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
@@ -198,15 +307,17 @@ def wait_for_job(base_url: str, job_id: str, timeout_s: float) -> dict[str, obje
         time.sleep(min(_POLL_INTERVAL_S, _remaining(deadline)))
 
 
-def _decode_progress(raw: bytes) -> list[dict[str, object]]:
+def _decode_progress(raw: bytes, deadline: float) -> list[dict[str, object]]:
     events = []
     data_lines = []
-    for line in raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in io.StringIO(raw.decode("utf-8-sig", errors="replace"), newline=None):
+        _remaining(deadline)
+        line = line.removesuffix("\n")
         if line.startswith("data:"):
             data_lines.append(line[5:].removeprefix(" "))
         elif not line and data_lines:
             try:
-                event = json.loads("\n".join(data_lines))
+                event = _loads("\n".join(data_lines), deadline)
             except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict):

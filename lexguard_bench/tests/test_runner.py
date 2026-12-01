@@ -40,6 +40,8 @@ def api():
             state.polls = 0
             if state.mode == "http_error":
                 self.send(503, {"detail": PRIVATE})
+            elif isinstance(state.mode, int):
+                self.send(state.mode, {"detail": PRIVATE})
             elif state.mode == "redirect":
                 self.send_response(307)
                 self.send_header("Location", "/unexpected")
@@ -417,3 +419,42 @@ def test_rejected_ipv6_authority_is_sanitized(api, url):
         submit_text(url, {"contract_text": PRIVATE}, 1)
     assert PRIVATE not in str(err.value) and "::1" not in str(err.value)
     assert not api.requests
+
+
+def test_native_large_json_cannot_hold_caller_past_deadline(api, monkeypatch):
+    from lexguard_bench import http_client
+
+    response = b'{"status":"complete","result":{"rows":[' + b'{"x":1},' * 2_000_000 + b'{}]}}'
+    monkeypatch.setattr(http_client, "_read_response", lambda *args: response)
+    started = time.perf_counter()
+    with pytest.raises(http_client.BenchmarkHTTPError) as err:
+        http_client.wait_for_job(api.url, "job-1", 0.05)
+    assert err.value.category == "timeout"
+    assert time.perf_counter() - started < 0.3
+
+
+def test_large_json_preserves_lexguard_response_fields(api, monkeypatch):
+    from lexguard_bench import http_client
+
+    result = {"rows": [None, True, False, 4, -6.5e-9, {"unicode": "😀\\\n" * 24000}]}
+    response = json.dumps({"status": "complete", "result": result}).encode()
+    assert 128_000 < len(response) < 32 * 1024 * 1024
+    monkeypatch.setattr(http_client, "_read_response", lambda *args: response)
+    assert http_client.wait_for_job(api.url, "job-1", 2)["result"] == result
+
+
+@pytest.mark.parametrize("status", [408, 502, 504])
+def test_ambiguous_http_submission_stops_before_measured_work(api, tmp_path, status):
+    from lexguard_bench.runner import run_profile
+
+    api.mode = status
+    cases, profiles = load_manifest(MANIFEST)
+    row, = run_profile(replace(profiles[0], base_url=api.url), cases[:1], 1, 1, tmp_path, 1)
+    assert row.warmup and row.failure_category == "http_error"
+    assert api.requests == ["/api/contracts/text"]
+    raw = (tmp_path / "raw.json").read_text(encoding="utf-8")
+    assert PRIVATE not in raw
+    artifact = json.loads(raw)
+    assert artifact["metadata"]["stop_reason"] == "unresolved_warmup_http_error"
+    assert artifact["observations"] == [json.loads(row.to_json())]
+    assert len(list(csv.DictReader((tmp_path / "observations.csv").read_text().splitlines()))) == 1

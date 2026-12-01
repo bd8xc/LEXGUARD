@@ -140,14 +140,12 @@ def _payload(case: CorpusCase) -> tuple[dict[str, object], int, str]:
 def _attempt(base_url: str, payload: dict, timeout_s: float) -> tuple[dict, list[dict], float, str | None, bool]:
     started = time.perf_counter()
     deadline = started + timeout_s
-    job_id = None
     try:
         job_id = submit_text(base_url, payload, _remaining(deadline))
         job = wait_for_job(base_url, job_id, _remaining(deadline))
     except BenchmarkHTTPError as exc:
-        # A lost or malformed submission reply can hide a job that was accepted.
-        unresolved = job_id is not None or exc.category in {"timeout", "invalid_response", "network_error"}
-        return {}, [], (time.perf_counter() - started) * 1000, exc.category, unresolved
+        # A proxy or server error can hide an accepted job even before we get its ID.
+        return {}, [], (time.perf_counter() - started) * 1000, exc.category, True
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     failure = "job_failed" if job["status"] == "failed" else None
