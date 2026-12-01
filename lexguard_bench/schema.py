@@ -4,7 +4,7 @@ import hashlib
 import ipaddress
 import json
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -24,11 +24,21 @@ _METADATA_PATTERNS = {
     "timestamp_utc": r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)",
     "revision": r"[0-9a-fA-F]{7,64}",
     "python_version": r"[0-9][A-Za-z0-9.]{0,31}",
-    "platform": r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,127}",
-    "provider": r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}",
-    "model": r"[A-Za-z0-9][A-Za-z0-9._/: -]{0,127}",
-    "coi_fixture_version": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+    "coi_fixture_version": r"v?\d{1,8}(?:\.\d{1,8}){0,2}|[0-9a-f]{7,40}",
     "contract_sha256": r"[0-9a-f]{64}",
+}
+
+_PROFILES = {"ollama-cpu", "ollama-gpu", "groq"}
+_AGENTS = {"cr", "cl", "coi", "le"}
+_STAGES = _AGENTS | {"extract", "segment", "rag", "llm", "report"}
+_AGENT_STATUSES = {"complete", "incomplete", "unavailable", "skipped", "unknown"}
+_FAILURE_CATEGORIES = {
+    "dry_run", "http_error", "invalid_response", "job_failed", "network_error",
+    "protocol_error", "submission_failed", "timeout", "unavailable", "unknown",
+}
+_METADATA_CODES = {
+    "platform": {"windows", "linux", "darwin", "freebsd", "openbsd", "netbsd"},
+    "provider": {"ollama", "groq", "openai_compatible"},
 }
 
 
@@ -110,6 +120,8 @@ class CorpusCase:
 
 @dataclass(frozen=True)
 class Observation:
+    """A result identified by a runner-generated ID and a configured corpus ID."""
+
     run_id: str
     profile: str
     case_id: str
@@ -124,17 +136,67 @@ class Observation:
     metadata: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        for name in ("run_id", "case_id"):
+            value = getattr(self, name)
+            if (
+                not isinstance(value, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value)
+                or value.lower().startswith(("gsk_", "sk-"))
+            ):
+                raise ValueError(f"{name} must be a short benchmark identifier")
+        if not isinstance(self.profile, str) or self.profile not in _PROFILES:
+            raise ValueError("profile must be a supported benchmark profile")
+        for name in ("warmup", "completed"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        _require_count(self.input_chars, "input_chars")
+        if self.clause_count is not None:
+            _require_count(self.clause_count, "clause_count")
+        if self.completed or self.total_ms is not None:
+            _require_duration(self.total_ms, "total_ms")
+        for name in ("stage_ms", "agent_statuses", "metadata"):
+            if not isinstance(getattr(self, name), dict):
+                raise ValueError(f"{name} must be an object")
+
+        stages = {}
+        for name, duration in self.stage_ms.items():
+            _require_duration(duration, "stage_ms")
+            if name in _STAGES:
+                stages[name] = duration
+        statuses = {}
+        for name, status in self.agent_statuses.items():
+            agent = _known_code(name, _AGENTS)
+            if agent is not None:
+                statuses[agent] = _known_code(status, _AGENT_STATUSES) or "unknown"
+        object.__setattr__(self, "stage_ms", stages)
+        object.__setattr__(self, "agent_statuses", statuses)
+        if self.failure_category is not None:
+            category = _known_code(self.failure_category, _FAILURE_CATEGORIES)
+            object.__setattr__(self, "failure_category", category or "unknown")
         object.__setattr__(self, "metadata", _sanitize_metadata(self.metadata))
 
     def to_json(self) -> str:
         """Serialize the record as JSON, with unavailable measurements as null."""
-        record = asdict(self)
-        record["metadata"] = _sanitize_metadata(self.metadata)
-        return json.dumps(record, allow_nan=False)
+        # Revalidate mutable dictionaries before they cross the export boundary.
+        return json.dumps(asdict(replace(self)), allow_nan=False)
 
     @classmethod
     def from_json(cls, payload: str) -> "Observation":
-        return cls(**json.loads(payload))
+        record = json.loads(payload)
+        if not isinstance(record, dict):
+            raise ValueError("Observation must be a JSON object")
+        try:
+            return cls(**record)
+        except TypeError:
+            raise ValueError("Observation has missing or unsupported fields") from None
+
+
+def _known_code(value: object, allowed: set[str]) -> str | None:
+    if isinstance(value, str):
+        code = value.strip().lower()
+        if code in allowed:
+            return code
+    return None
 
 
 def _sanitize_metadata(metadata: dict[str, object]) -> dict[str, object]:
@@ -149,8 +211,14 @@ def _sanitize_metadata(metadata: dict[str, object]) -> dict[str, object]:
         safe["api_host"] = host
     for name, pattern in _METADATA_PATTERNS.items():
         value = metadata.get(name)
-        if isinstance(value, str) and "://" not in value and re.fullmatch(pattern, value):
+        if isinstance(value, str) and re.fullmatch(pattern, value):
             safe[name] = value
+    # Provider and platform are controlled codes. Free-form model names have
+    # no trusted source in a serialized observation.
+    for name, allowed in _METADATA_CODES.items():
+        code = _known_code(metadata.get(name), allowed)
+        if code is not None:
+            safe[name] = code
     repetition = metadata.get("repetition")
     if type(repetition) is int and repetition >= 0:
         safe["repetition"] = repetition
@@ -158,6 +226,16 @@ def _sanitize_metadata(metadata: dict[str, object]) -> dict[str, object]:
     if isinstance(graph_ready, bool):
         safe["graph_ready"] = graph_ready
     return safe
+
+
+def _require_count(value: object, name: str) -> None:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_duration(value: object, name: str) -> None:
+    if type(value) not in (int, float) or not 0 <= value < float("inf"):
+        raise ValueError(f"{name} must be a finite, non-negative number")
 
 
 def _require_text(value: object, name: str) -> None:

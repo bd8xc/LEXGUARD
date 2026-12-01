@@ -165,3 +165,121 @@ def test_unavailable_observation_preserves_null_measurements():
     )
     assert Observation.from_json(observation.to_json()) == observation
     assert json.loads(observation.to_json())["total_ms"] is None
+
+
+@pytest.fixture
+def observation_record():
+    return {
+        "run_id": "run-1",
+        "profile": "ollama-cpu",
+        "case_id": "alpha",
+        "warmup": False,
+        "completed": True,
+        "total_ms": 100,
+        "input_chars": 700,
+        "clause_count": 4,
+        "stage_ms": {"cr": 80},
+        "agent_statuses": {"cr": "complete"},
+        "failure_category": None,
+        "metadata": {},
+    }
+
+
+def test_observation_drops_sensitive_values_from_known_and_unknown_fields(observation_record):
+    contract = "Reserved synthetic contract body"
+    key = "gsk_SyntheticProbeKey123"
+    url = "https://demo:credential-probe@bench.example:8443/path?key=query-probe"
+    observation_record.update(
+        completed=False,
+        failure_category={"message": url, "body": contract},
+        agent_statuses={"cr": contract, "cl": {"detail": key}, "COI": " Unavailable ", key: "complete"},
+        stage_ms={"cr": 80, key: 1},
+        metadata={"provider": contract, "model": key, "platform": contract, "api_url": url},
+    )
+    observation = Observation.from_json(json.dumps(observation_record))
+    encoded = observation.to_json()
+    for probe in (contract, key, url, "credential-probe", "query-probe"):
+        assert probe not in encoded
+    parsed = json.loads(encoded)
+    assert parsed["agent_statuses"] == {"cr": "unknown", "cl": "unknown", "coi": "unavailable"}
+    assert parsed["failure_category"] == "unknown"
+    assert parsed["stage_ms"] == {"cr": 80}
+    assert parsed["metadata"] == {"api_host": "bench.example"}
+
+
+def test_observation_preserves_controlled_labels_and_failure_code(observation_record):
+    observation_record.update(
+        completed=False,
+        failure_category=" TIMEOUT ",
+        metadata={"provider": "Ollama", "platform": "Windows", "coi_fixture_version": "v1"},
+    )
+    parsed = json.loads(Observation(**observation_record).to_json())
+    assert parsed["failure_category"] == "timeout"
+    assert parsed["metadata"] == {"provider": "ollama", "platform": "windows", "coi_fixture_version": "v1"}
+
+
+def test_observation_export_rechecks_mutable_maps(observation_record):
+    observation = Observation(**observation_record)
+    observation.agent_statuses["cr"] = "raw probe error body"
+    observation.metadata["model"] = "gsk_SyntheticProbeKey123"
+    encoded = observation.to_json()
+    assert "raw probe error body" not in encoded
+    assert "gsk_SyntheticProbeKey123" not in encoded
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("run_id", "https://demo:credential-probe@bench.example"),
+        ("run_id", "gsk_SyntheticProbeKey123"),
+        ("profile", "gsk_SyntheticProbeKey123"),
+        ("case_id", "Reserved synthetic contract body"),
+        ("case_id", "sk-proj-SyntheticProbeKey123"),
+    ],
+)
+def test_observation_rejects_unsafe_identifiers(observation_record, field, value):
+    observation_record[field] = value
+    with pytest.raises(ValueError, match=field) as error:
+        Observation(**observation_record)
+    assert value not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("warmup", "false"),
+        ("completed", 1),
+        ("input_chars", "700"),
+        ("input_chars", -1),
+        ("input_chars", True),
+        ("clause_count", 4.5),
+        ("clause_count", -1),
+        ("total_ms", None),
+        ("total_ms", "100"),
+        ("total_ms", -1),
+        ("total_ms", float("inf")),
+        ("total_ms", float("nan")),
+        ("stage_ms", ["cr", 80]),
+        ("stage_ms", {"cr": "80"}),
+        ("stage_ms", {"cr": -1}),
+        ("stage_ms", {"cr": True}),
+        ("stage_ms", {"cr": float("inf")}),
+        ("agent_statuses", []),
+        ("metadata", []),
+    ],
+)
+def test_observation_rejects_malformed_payload(observation_record, field, value):
+    observation_record[field] = value
+    with pytest.raises(ValueError, match=field):
+        Observation.from_json(json.dumps(observation_record))
+
+
+def test_observation_rejects_invalid_duration_at_construction(observation_record):
+    observation_record["stage_ms"] = {"cr": "80"}
+    with pytest.raises(ValueError, match="stage_ms"):
+        Observation(**observation_record)
+
+
+def test_observation_rejects_non_object_json():
+    with pytest.raises(ValueError, match="object"):
+        Observation.from_json("[]")
