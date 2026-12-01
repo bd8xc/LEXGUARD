@@ -272,6 +272,49 @@ def test_observation_omits_jwt_shaped_api_hosts(observation_record, field):
     assert token.lower() not in observation.to_json().lower()
 
 
+# Encodes {"kid":"k","alg":"HS256"} and a JSON payload with a leading space.
+_JWT_PROBE = "eyJraWQiOiJrIiwiYWxnIjoiSFMyNTYifQ.IHsiYSI6MX0.c2ln"
+
+
+@pytest.mark.parametrize("value", [
+    _JWT_PROBE,
+    "run-" + _JWT_PROBE,
+    "run-sk-" + "a" * 48,
+    "run-sk-" + "Ab12" * 8,
+])
+def test_rejects_embedded_or_reordered_credentials_in_run_id(observation_record, value):
+    assert len(value) <= 64
+    observation_record["run_id"] = value
+    with pytest.raises(ValueError, match="run_id") as error:
+        Observation.from_json(json.dumps(observation_record))
+    assert value not in str(error.value)
+
+
+@pytest.mark.parametrize("field", ["api_host", "api_url"])
+@pytest.mark.parametrize("host", [
+    _JWT_PROBE,
+    "run-" + _JWT_PROBE + ".example",
+    _JWT_PROBE.lower(),
+    "bench-sk-proj-SyntheticProbe123.example",
+])
+def test_omits_embedded_or_reordered_credentials_in_host(observation_record, host, field):
+    observation_record["metadata"] = {field: host if field == "api_host" else f"https://{host}:8443/api"}
+    record = Observation.from_json(json.dumps(observation_record))
+    assert json.loads(record.to_json())["metadata"] == {}
+
+
+@pytest.mark.parametrize("field", ["api_host", "api_url"])
+def test_preserves_ordinary_prefixed_and_dotted_names(observation_record, field):
+    host = "bench-sk-bratislava.eyjlab.example"
+    observation_record.update(run_id="run-sk-bratislava.v2", metadata={
+        field: host.upper() if field == "api_host" else f"https://{host.upper()}/api",
+    })
+    record = Observation.from_json(json.dumps(observation_record))
+    exported = json.loads(record.to_json())
+    assert exported["run_id"] == "run-sk-bratislava.v2"
+    assert exported["metadata"] == {"api_host": host}
+
+
 def test_observation_preserves_sk_segments_in_ids_and_hosts(observation_record):
     host = "bench-sk-bratislava.example"
     observation_record.update(

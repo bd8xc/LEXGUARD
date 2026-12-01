@@ -31,18 +31,21 @@ _METADATA_PATTERNS = {
 _LEGACY_SK_TOKEN = r"sk-(?:(?=[a-z0-9]{16})(?=[a-z]*[0-9])[a-z0-9]+|[a-z0-9]{48})"
 _IDENTIFIER_CREDENTIAL = re.compile(
     r"(?:^|[._-])(?:gh[pousr]_|github_pat_|gsk_|sk-(?:proj|svcacct)-|api[-_]?key[-_])[a-z0-9]"
-    rf"|^{_LEGACY_SK_TOKEN}$",
+    rf"|(?:^|[._-]){_LEGACY_SK_TOKEN}(?=[._-]|$)",
     re.IGNORECASE,
 )
 _HOST_CREDENTIAL = re.compile(
-    rf"(?:^|\.)(?:sk-(?:proj|svcacct)-[a-z0-9-]+|{_LEGACY_SK_TOKEN}|api-?key-[a-z0-9-]+)(?=\.|$)",
+    rf"(?:^|[.-])(?:sk-(?:proj|svcacct)-[a-z0-9-]+|{_LEGACY_SK_TOKEN}|api-?key-[a-z0-9-]+)(?=[.-]|$)",
     re.IGNORECASE,
 )
-# JWTs can pass DNS syntax. Hostnames may have been lowercased during URL parsing.
+# URL parsing folds hostname case, so a base64 decode there loses information.
+# Match the encoded opening brace and the invariant base64 characters of a
+# quoted "alg" or "typ" at each of its three possible byte alignments.
+# The payload and signature are opaque base64url segments.
 _COMPACT_JWT = re.compile(
-    r"(?:^|\.)(?:eyj[a-z0-9_-]*\.eyj[a-z0-9_-]+"
-    r"|eyj(?:hbgci|0exai)[a-z0-9_-]*\.[a-z0-9_-]+)\.[a-z0-9_-]+(?=\.|$)",
-    re.IGNORECASE,
+    r"(?:^|[._-])(?=e[w-z])(?=[a-z0-9_-]*(?:ImFsZy|JhbGci|iYWxnI|InR5cC|J0eXAi|idHlwI))"
+    r"[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+(?=\.|$)",
+    re.IGNORECASE | re.ASCII,
 )
 _DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _AGENTS = {"cr", "cl", "coi", "le"}
@@ -58,9 +61,9 @@ _METADATA_CODES = {
 
 
 def _hostname(value: str) -> str | None:
-    if _HOST_CREDENTIAL.search(value) or _COMPACT_JWT.search(value):
-        return None
     if len(value.rstrip(".")) <= 253 and re.fullmatch(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*\.?", value):
+        if _HOST_CREDENTIAL.search(value) or _COMPACT_JWT.search(value):
+            return None
         return value.lower()
     try:
         address = ipaddress.IPv6Address(value)
