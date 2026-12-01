@@ -28,7 +28,22 @@ _METADATA_PATTERNS = {
     "contract_sha256": r"[0-9a-f]{64}",
 }
 
-_CREDENTIAL_PREFIX = re.compile(r"(?:^|[._-])(?:gsk[-_]|sk[-_]|api[-_]?key[-_])", re.IGNORECASE)
+_LEGACY_SK_TOKEN = r"sk-(?:(?=[a-z0-9]{16})(?=[a-z]*[0-9])[a-z0-9]+|[a-z0-9]{48})"
+_IDENTIFIER_CREDENTIAL = re.compile(
+    r"(?:^|[._-])(?:gh[pousr]_|github_pat_|gsk_|sk-(?:proj|svcacct)-|api[-_]?key[-_])[a-z0-9]"
+    rf"|^{_LEGACY_SK_TOKEN}$",
+    re.IGNORECASE,
+)
+_HOST_CREDENTIAL = re.compile(
+    rf"(?:^|\.)(?:sk-(?:proj|svcacct)-[a-z0-9-]+|{_LEGACY_SK_TOKEN}|api-?key-[a-z0-9-]+)(?=\.|$)",
+    re.IGNORECASE,
+)
+# JWTs can pass DNS syntax. Hostnames may have been lowercased during URL parsing.
+_COMPACT_JWT = re.compile(
+    r"(?:^|\.)(?:eyj[a-z0-9_-]*\.eyj[a-z0-9_-]+"
+    r"|eyj(?:hbgci|0exai)[a-z0-9_-]*\.[a-z0-9_-]+)\.[a-z0-9_-]+(?=\.|$)",
+    re.IGNORECASE,
+)
 _DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _AGENTS = {"cr", "cl", "coi", "le"}
 _AGENT_STATUSES = {"complete", "incomplete", "unavailable", "skipped", "unknown"}
@@ -43,7 +58,7 @@ _METADATA_CODES = {
 
 
 def _hostname(value: str) -> str | None:
-    if _CREDENTIAL_PREFIX.search(value):
+    if _HOST_CREDENTIAL.search(value) or _COMPACT_JWT.search(value):
         return None
     if len(value.rstrip(".")) <= 253 and re.fullmatch(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*\.?", value):
         return value.lower()
@@ -72,6 +87,12 @@ def contract_sha256(path: Path) -> str:
 
 @dataclass(frozen=True)
 class BenchmarkProfile:
+    """Use a short ID for name and a display label for text with spaces.
+
+    Names start with an ASCII letter or digit and may also contain dots,
+    underscores, and hyphens, up to 64 characters total.
+    """
+
     name: str
     label: str
     base_url: str
@@ -123,7 +144,7 @@ class CorpusCase:
 
 @dataclass(frozen=True)
 class Observation:
-    """A result identified by a runner-generated ID and a configured corpus ID."""
+    """A result using a runner ID, a corpus ID, and a BenchmarkProfile name."""
 
     run_id: str
     profile: str
@@ -230,7 +251,8 @@ def _require_identifier(value: object, name: str) -> None:
     if (
         not isinstance(value, str)
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
-        or _CREDENTIAL_PREFIX.search(value)
+        or _IDENTIFIER_CREDENTIAL.search(value)
+        or _COMPACT_JWT.search(value)
     ):
         raise ValueError(f"{name} must be a short benchmark identifier")
 

@@ -233,6 +233,9 @@ def test_observation_export_rechecks_mutable_maps(observation_record):
         ("run_id", "gsk_SyntheticProbeKey123"),
         ("run_id", "api_key_SyntheticProbe123"),
         ("run_id", "run-SK-proj-SyntheticProbe123"),
+        ("run_id", "ghp_SyntheticProbeToken123"),
+        ("run_id", "run-github_pat_SyntheticProbeToken123"),
+        ("run_id", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"),
         ("profile", "gsk_SyntheticProbeKey123"),
         ("case_id", "Reserved synthetic contract body"),
         ("case_id", "sk-proj-SyntheticProbeKey123"),
@@ -260,6 +263,28 @@ def test_observation_omits_credential_shaped_api_hosts(observation_record, metad
     assert "api_host" not in json.loads(encoded)["metadata"]
 
 
+@pytest.mark.parametrize("field", ["api_host", "api_url"])
+def test_observation_omits_jwt_shaped_api_hosts(observation_record, field):
+    token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.SyntheticSignature123"
+    observation_record["metadata"] = {field: token if field == "api_host" else f"https://{token}:8443"}
+    observation = Observation(**observation_record)
+    assert observation.metadata == {}
+    assert token.lower() not in observation.to_json().lower()
+
+
+def test_observation_preserves_sk_segments_in_ids_and_hosts(observation_record):
+    host = "bench-sk-bratislava.example"
+    observation_record.update(
+        run_id="run-sk-bratislava",
+        metadata={"api_url": f"https://{host}:8443"},
+    )
+    observation = Observation.from_json(Observation(**observation_record).to_json())
+    assert observation.run_id == "run-sk-bratislava"
+    assert observation.metadata["api_host"] == host
+    assert sanitize_api_host("https://eyjlab.example.com") == "eyjlab.example.com"
+    assert sanitize_api_host("https://sk-centraleuropebenchmark.example") == "sk-centraleuropebenchmark.example"
+
+
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1", "bench-api.example"])
 def test_observation_preserves_benchmark_ids_and_api_hosts(observation_record, host):
     observation_record.update(run_id="run_2026-12-01T010203Z", metadata={"api_host": host})
@@ -269,10 +294,18 @@ def test_observation_preserves_benchmark_ids_and_api_hosts(observation_record, h
 
 
 def test_observation_accepts_custom_benchmark_profile(observation_record):
-    profile = BenchmarkProfile("custom-gpu-lab", "Custom GPU Lab", "http://bench-api.example")
+    profile = BenchmarkProfile("custom-sk-bratislava", "Custom GPU Lab", "http://bench-api.example")
     observation_record["profile"] = profile.name
     observation = Observation.from_json(Observation(**observation_record).to_json())
     assert observation.profile == profile.name
+
+
+def test_profile_name_and_observation_use_same_identifier_format(observation_record):
+    with pytest.raises(ValueError, match="name"):
+        BenchmarkProfile("Custom GPU Lab", "Custom GPU Lab", "http://bench-api.example")
+    observation_record["profile"] = "Custom GPU Lab"
+    with pytest.raises(ValueError, match="profile"):
+        Observation(**observation_record)
 
 
 def test_observation_preserves_custom_stage_timings(observation_record):
