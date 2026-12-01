@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from math import isfinite
 from statistics import median
 
-from .schema import Observation
+from .schema import Observation, _require_duration, _require_identifier
 
 
 _INPUT_LENGTH_LIMITS = (1_000, 5_000, 20_000, 50_000)
@@ -52,6 +52,7 @@ def _metrics(observations: Sequence[Observation]) -> dict:
                 unavailable[agent] += 1
         if not row.completed:
             failures[row.failure_category or "unknown"] += 1
+        if row.warmup or not row.completed:
             continue
 
         # Completed observations always have a duration under the schema.
@@ -61,16 +62,25 @@ def _metrics(observations: Sequence[Observation]) -> dict:
             clause_count += row.clause_count
             clause_times.append(row.total_ms)
         for stage, duration in row.stage_ms.items():
+            # The stage dictionary can be edited after Observation validation.
+            try:
+                _require_identifier(stage, "stage_ms stage name")
+                _require_duration(duration, "stage_ms")
+            except ValueError:
+                continue
             stages[stage].append(duration)
 
+    failed = sum(failures.values())
+    completed = len(observations) - failed
     elapsed_ms = sum(totals)
     totals.sort()
     return {
         "attempted": len(observations),
-        "completed": len(totals),
-        "failed": len(observations) - len(totals),
+        "completed": completed,
+        "failed": failed,
+        "timing_samples": len(totals),
         "failure_counts": dict(sorted(failures.items())),
-        "completion_rate": _ratio(len(totals), len(observations)),
+        "completion_rate": _ratio(completed, len(observations)),
         "unavailable_agent_rate": _ratio(sum(unavailable.values()), sum(statuses.values())),
         "unavailable_agent_rates": {
             agent: unavailable[agent] / statuses[agent] for agent in sorted(statuses)
@@ -122,40 +132,37 @@ def _profiles(observations: Sequence[Observation]) -> dict[str, list[Observation
 
 
 def summarize(observations: Sequence[Observation]) -> dict[str, object]:
-    """Summarize each profile, including measured case and size-band breakdowns.
+    """Summarize each profile with case and size-band breakdowns.
 
     Supply observations in execution order within each profile and run ID.
-    The first attempt in each batch is cold, including when it is a warm-up.
-    Warm metrics use later measured attempts. The measured view explicitly
-    pools all non-warm-up attempts.
+    The first attempt in each batch belongs to the cold group. Later
+    attempts belong to the warm group. The measured view pools both groups.
 
-    Availability rates use reported specialist statuses from all attempts
-    in the relevant group. Clause throughput uses completed attempts with a
+    Reliability includes warm-up attempts. Timing and throughput use only
+    completed non-warm-up attempts. Clause throughput further requires a
     known clause count, including zero.
     """
     profiles = {}
     for profile, rows in sorted(_profiles(observations).items()):
         seen_runs = set()
-        cold, warm, measured = [], [], []
+        cold, warm = [], []
         cases = defaultdict(list)
         for row in rows:
             if row.run_id not in seen_runs:
                 cold.append(row)
                 seen_runs.add(row.run_id)
-            elif not row.warmup:
+            else:
                 warm.append(row)
-            if not row.warmup:
-                measured.append(row)
-                cases[row.case_id].append(row)
+            cases[row.case_id].append(row)
 
         profiles[profile] = {
-            "warmup_count": len(rows) - len(measured),
-            "measured": _metrics(measured),
+            "warmup_count": sum(row.warmup for row in rows),
+            "measured": _metrics(rows),
             "cold": _metrics(cold),
             "warm": _metrics(warm),
             "cases": {case_id: _metrics(group) for case_id, group in sorted(cases.items())},
-            "input_length_bands": _bands(measured, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars),
-            "clause_count_bands": _bands(measured, _CLAUSE_COUNT_LIMITS, lambda row: row.clause_count),
+            "input_length_bands": _bands(rows, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars),
+            "clause_count_bands": _bands(rows, _CLAUSE_COUNT_LIMITS, lambda row: row.clause_count),
         }
     return {"profiles": profiles}
 
@@ -165,17 +172,16 @@ def working_range(
 ) -> dict[str, object]:
     """Pick each profile's largest observed character band with 100% completion.
 
-    Bands use measured attempts. Each qualifying band must have a p95 at or
-    below the supplied limit, when set. The result describes observed bands
-    independently, with no assumption about untested or smaller bands.
+    Completion includes all attempts. Each qualifying band must have a p95
+    from completed non-warm-up attempts at or below the supplied limit, when
+    set. The result describes observed bands independently.
     """
     if max_p95_ms is not None and (not isfinite(max_p95_ms) or max_p95_ms < 0):
         raise ValueError("max_p95_ms must be finite and non-negative")
 
     profiles = {}
     for profile, rows in sorted(_profiles(observations).items()):
-        measured = [row for row in rows if not row.warmup]
-        bands = _bands(measured, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars)
+        bands = _bands(rows, _INPUT_LENGTH_LIMITS, lambda row: row.input_chars)
         chosen = None
         for band in reversed(bands):
             metrics = band["metrics"]

@@ -70,11 +70,12 @@ def test_failed_runs_and_warmups_are_excluded_from_timing_but_visible():
     profile = summarize(rows)["profiles"]["cpu"]
     measured = profile["measured"]
     assert profile["warmup_count"] == 1
-    assert (measured["attempted"], measured["completed"], measured["failed"]) == (3, 2, 1)
-    assert measured["completion_rate"] == pytest.approx(2 / 3)
+    assert (measured["attempted"], measured["completed"], measured["failed"]) == (4, 3, 1)
+    assert measured["completion_rate"] == pytest.approx(3 / 4)
+    assert measured["timing_samples"] == 2
     assert measured["failure_counts"] == {"timeout": 1}
-    assert measured["unavailable_agent_rate"] == pytest.approx(1 / 5)
-    assert measured["unavailable_agent_rates"] == {"cr": pytest.approx(1 / 3), "le": 0}
+    assert measured["unavailable_agent_rate"] == pytest.approx(2 / 6)
+    assert measured["unavailable_agent_rates"] == {"cr": pytest.approx(2 / 4), "le": 0}
     assert measured["total_ms"] == {
         "median": 2000, "p90": 2800, "p95": 2900, "min": 1000, "max": 3000,
     }
@@ -83,8 +84,14 @@ def test_failed_runs_and_warmups_are_excluded_from_timing_but_visible():
     assert measured["cases_per_minute"] == 30
     assert measured["stage_median_ms"] == {"cl": 0, "cr": 300, "rag": 30}
     assert measured["stage_sample_counts"] == {"cl": 1, "cr": 2, "rag": 1}
-    assert profile["cold"]["total_ms"]["median"] == 30_000
-    assert profile["warm"] == measured
+    cold = profile["cold"]
+    assert cold["completion_rate"] == 1
+    assert cold["timing_samples"] == 0
+    assert all(value is None for value in cold["total_ms"].values())
+    assert all(cold[key] is None for key in ("chars_per_second", "clauses_per_second", "cases_per_minute"))
+    assert cold["stage_median_ms"] == {}
+    assert profile["warm"]["attempted"] == 3
+    assert profile["warm"]["total_ms"] == measured["total_ms"]
 
 
 def test_profile_case_and_band_comparisons_retain_equal_size_cases():
@@ -121,9 +128,16 @@ def test_cold_is_first_observation_for_each_ordered_profile_batch():
         observation(run_id="batch-2", total_ms=4000),
     ]
     profiles = summarize(rows)["profiles"]
-    assert profiles["cpu"]["cold"]["total_ms"]["median"] == 5000
+    cold = profiles["cpu"]["cold"]
+    assert cold["attempted"] == 2
+    assert cold["timing_samples"] == 1
+    assert cold["total_ms"]["median"] == 2000
+    assert (cold["chars_per_second"], cold["clauses_per_second"], cold["cases_per_minute"]) == (
+        500, 2.5, 30,
+    )
     assert profiles["cpu"]["warm"]["total_ms"]["median"] == 3500
-    assert profiles["cpu"]["measured"]["attempted"] == 3
+    assert profiles["cpu"]["warm"]["attempted"] == 3
+    assert profiles["cpu"]["measured"]["attempted"] == 5
     assert profiles["gpu"]["cold"]["attempted"] == 1
     assert profiles["gpu"]["warm"]["attempted"] == 0
 
@@ -137,7 +151,8 @@ def test_missing_measurements_and_zero_elapsed_time_produce_json_nulls():
     summary = summarize(rows)
     json.dumps(summary, allow_nan=False)
     profiles = summary["profiles"]
-    assert profiles["warmup-only"]["measured"]["completion_rate"] is None
+    assert profiles["warmup-only"]["measured"]["completion_rate"] == 1
+    assert profiles["warmup-only"]["measured"]["total_ms"]["p95"] is None
     assert profiles["failed"]["measured"]["completion_rate"] == 0
     assert profiles["failed"]["measured"]["failure_counts"] == {"unknown": 1}
     assert profiles["failed"]["measured"]["total_ms"]["p95"] is None
@@ -164,11 +179,57 @@ def test_working_range_selects_largest_eligible_band_per_profile():
     assert result["status"] == "ok"
     profiles = result["profiles"]
     assert profiles["cpu"]["band"]["upper_bound"] == 5000
-    assert profiles["cpu"]["band"]["observed_max"] == 3000
+    assert profiles["cpu"]["band"]["observed_max"] == 5000
+    assert profiles["cpu"]["band"]["metrics"]["total_ms"]["p95"] == 1500
     assert profiles["gpu"]["band"]["upper_bound"] == 20_000
     assert profiles["groq"] == {"status": "insufficient_data", "band": None}
     assert working_range(rows)["profiles"]["cpu"]["band"]["upper_bound"] is None
     assert working_range(rows, max_p95_ms=399)["status"] == "insufficient_data"
+
+
+def test_later_failed_warmup_counts_in_reliability_and_working_range():
+    rows = [
+        observation(warmup=True, total_ms=8000),
+        observation(
+            warmup=True, completed=False, total_ms=9000, failure_category="timeout",
+            agent_statuses={"cr": "unavailable"}, stage_ms={"cr": 8000},
+        ),
+        observation(),
+    ]
+    profile = summarize(rows)["profiles"]["cpu"]
+    assert profile["warmup_count"] == 2
+    for metrics, attempted in (
+        (profile["measured"], 3),
+        (profile["warm"], 2),
+        (profile["cases"]["alpha"], 3),
+        (profile["input_length_bands"][0]["metrics"], 3),
+        (profile["clause_count_bands"][0]["metrics"], 3),
+    ):
+        assert metrics["attempted"] == attempted
+        assert metrics["failed"] == 1
+        assert metrics["completion_rate"] == (attempted - 1) / attempted
+        assert metrics["failure_counts"] == {"timeout": 1}
+        assert metrics["unavailable_agent_rates"]["cr"] == 1 / attempted
+        assert metrics["total_ms"]["p95"] == 1000
+        assert metrics["stage_median_ms"]["cr"] == 200
+    assert working_range(rows)["profiles"]["cpu"] == {"status": "insufficient_data", "band": None}
+    assert working_range(rows[:1])["status"] == "insufficient_data"
+
+
+@pytest.mark.parametrize(
+    ("stage", "duration"),
+    [("stage.sk-proj-fakevalue", 11), ("invalid label", 12), (13, 13), ("bad-duration", float("nan"))],
+)
+def test_mutated_stage_labels_and_durations_are_filtered_at_aggregation(stage, duration):
+    row = observation(stage_ms={"server.custom-stage_v2": 42})
+    row.stage_ms[stage] = duration
+    profile = summarize([row])["profiles"]["cpu"]
+    metrics = working_range([row])["profiles"]["cpu"]["band"]["metrics"]
+    for output in (profile["measured"], profile["cold"], profile["cases"]["alpha"], metrics):
+        assert output["stage_median_ms"] == {"server.custom-stage_v2": 42}
+        assert output["stage_sample_counts"] == {"server.custom-stage_v2": 1}
+    json.dumps(profile, allow_nan=False)
+    assert row.stage_ms.keys() == {"server.custom-stage_v2", stage}
 
 
 @pytest.mark.parametrize("limit", [-1, float("inf"), float("nan")])
