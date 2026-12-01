@@ -5,8 +5,10 @@ import json
 import re
 import socket
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from threading import TIMEOUT_MAX, Thread
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 from .schema import BenchmarkProfile
@@ -17,6 +19,7 @@ _MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 _EVENT_LIMIT_BYTES = 4 * 1024 * 1024
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TIMEOUT_MESSAGE = "LexGuard exceeded the per-job timeout."
+_Decoded = TypeVar("_Decoded")
 
 
 class BenchmarkHTTPError(Exception):
@@ -109,15 +112,28 @@ def _read_response(connection: _DeadlineConnection, path: str, content_type: str
         connection.close()
 
 
-def _request(url: str, deadline: float, limit: int, content_type: str, body: bytes | None = None) -> bytes:
+def _request(url: str, deadline: float, limit: int, content_type: str,
+             decode: Callable[[bytes], _Decoded], body: bytes | None = None) -> _Decoded:
     target = urlsplit(url)
     connection_type = _DeadlineHTTPSConnection if target.scheme == "https" else _DeadlineConnection
-    connection = connection_type(target.hostname, target.port, deadline)
-    response = Future[bytes]()
+    # An explicit port prevents http.client from splitting an IPv6 literal on a colon.
+    # BenchmarkProfile has already rejected credentials and scoped addresses.
+    port = target.port if target.port is not None else connection_type.default_port
+    connection = None
+    response = Future[_Decoded]()
 
     def exchange() -> None:
+        nonlocal connection
         try:
-            response.set_result(_read_response(connection, target.path, content_type, limit, body))
+            try:
+                connection = connection_type(target.hostname, port, deadline)
+            except (OSError, http.client.HTTPException, ValueError):
+                raise BenchmarkHTTPError("network_error", "Could not communicate with the LexGuard API.") from None
+            raw = _read_response(connection, target.path, content_type, limit, body)
+            _remaining(deadline)
+            decoded = decode(raw)
+            _remaining(deadline)
+            response.set_result(decoded)
         except Exception as exc:
             response.set_exception(exc)
 
@@ -125,28 +141,32 @@ def _request(url: str, deadline: float, limit: int, content_type: str, body: byt
     # whole blocking exchange, including DNS, and shut down any connected socket.
     Thread(target=exchange, daemon=True).start()
     try:
-        data = response.result(timeout=_remaining(deadline))
+        decoded = response.result(timeout=_remaining(deadline))
     except TimeoutError:
-        connection.interrupt()
+        if connection is not None:
+            connection.interrupt()
         raise BenchmarkHTTPError("timeout", _TIMEOUT_MESSAGE) from None
     except BenchmarkHTTPError:
-        connection.interrupt()
+        if connection is not None:
+            connection.interrupt()
         _remaining(deadline)
         raise
     _remaining(deadline)
-    return data
+    return decoded
 
 
-def _json_request(url: str, deadline: float, body: bytes | None = None) -> dict[str, object]:
-    data = _request(url, deadline, _MAX_RESPONSE_BYTES, "application/json", body)
+def _decode_json(data: bytes) -> dict[str, object]:
     try:
         decoded = json.loads(data)
     except (ValueError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
         raise BenchmarkHTTPError("invalid_response", "LexGuard returned an invalid JSON object.")
-    _remaining(deadline)
     return decoded
+
+
+def _json_request(url: str, deadline: float, body: bytes | None = None) -> dict[str, object]:
+    return _request(url, deadline, _MAX_RESPONSE_BYTES, "application/json", _decode_json, body)
 
 
 def submit_text(base_url: str, payload: dict[str, object], timeout_s: float) -> str:
@@ -166,18 +186,19 @@ def wait_for_job(base_url: str, job_id: str, timeout_s: float) -> dict[str, obje
     url = _job_url(base_url, job_id)
     while True:
         job = _json_request(url, deadline)
+        if "job_id" in job and job["job_id"] != job_id:
+            raise BenchmarkHTTPError("protocol_error", "LexGuard returned a response for a different job.")
         status = job.get("status")
         if status in ("complete", "failed"):
+            if status == "complete" and not isinstance(job.get("result"), dict):
+                raise BenchmarkHTTPError("invalid_response", "LexGuard returned an invalid completed job result.")
             return job
         if status not in ("queued", "running"):
             raise BenchmarkHTTPError("protocol_error", "LexGuard returned an unknown job state.")
         time.sleep(min(_POLL_INTERVAL_S, _remaining(deadline)))
 
 
-def replay_progress(base_url: str, job_id: str, timeout_s: float) -> list[dict[str, object]]:
-    """Read optional SSE progress after the job reaches a terminal state."""
-    url = _job_url(base_url, job_id) + "/events"
-    raw = _request(url, _deadline(timeout_s), _EVENT_LIMIT_BYTES, "text/event-stream")
+def _decode_progress(raw: bytes) -> list[dict[str, object]]:
     events = []
     data_lines = []
     for line in raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -192,3 +213,9 @@ def replay_progress(base_url: str, job_id: str, timeout_s: float) -> list[dict[s
                 events.append(event)
             data_lines.clear()
     return events
+
+
+def replay_progress(base_url: str, job_id: str, timeout_s: float) -> list[dict[str, object]]:
+    """Read optional SSE progress after the job reaches a terminal state."""
+    url = _job_url(base_url, job_id) + "/events"
+    return _request(url, _deadline(timeout_s), _EVENT_LIMIT_BYTES, "text/event-stream", _decode_progress)

@@ -1,5 +1,6 @@
 import csv
 import json
+import socket
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +20,7 @@ PRIVATE = "private-contract-and-provider-secret"
 
 @pytest.fixture
 def api():
-    state = SimpleNamespace(requests=[], payloads=[], polls=0, mode="complete")
+    state = SimpleNamespace(requests=[], payloads=[], hosts=[], polls=0, mode="complete")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -35,6 +36,7 @@ def api():
         def do_POST(self):
             state.requests.append(self.path)
             state.payloads.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            state.hosts.append(self.headers["Host"])
             state.polls = 0
             if state.mode == "http_error":
                 self.send(503, {"detail": PRIVATE})
@@ -81,7 +83,27 @@ def api():
                 self.send(404, {})
                 return
             state.polls += 1
-            if state.mode == "failed":
+            if state.mode == "drip_body":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"{")
+                    for _ in range(65):
+                        time.sleep(0.02)
+                        self.wfile.write(b" ")
+                except OSError:
+                    pass
+            elif state.mode == "malformed_poll" and len(state.payloads) == 2:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":')
+            elif state.mode == "malformed_terminal" and len(state.payloads) == 2:
+                self.send(200, {"status": "complete", "result": PRIVATE})
+            elif state.mode == "wrong_job" and len(state.payloads) == 2:
+                self.send(200, {"status": "complete", "result": {}, "job_id": "another-job"})
+            elif state.mode == "failed":
                 self.send(200, {"status": "failed", "error": PRIVATE})
             elif state.mode == "invalid":
                 self.send(200, {"status": PRIVATE})
@@ -295,3 +317,103 @@ def test_runner_rejects_unsupported_profile_before_any_io(api, tmp_path, dry_run
     with pytest.raises(ValueError, match="profile must be"):
         run_profile(profile, cases, 1, 0, output, 1, dry_run=dry_run)
     assert not api.requests and not output.exists()
+
+
+def test_dripping_poll_body_obeys_total_deadline(api):
+    from lexguard_bench.http_client import BenchmarkHTTPError, wait_for_job
+
+    api.mode = "drip_body"
+    started = time.perf_counter()
+    with pytest.raises(BenchmarkHTTPError) as err:
+        wait_for_job(api.url, "job-1", 0.2)
+    assert err.value.category == "timeout"
+    assert time.perf_counter() - started < 0.6
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_slow_json_decoding_obeys_same_deadline(api, monkeypatch, malformed):
+    from lexguard_bench import http_client
+
+    loads = json.loads
+
+    def slow_loads(data):
+        if isinstance(data, bytes) and b'"job_id"' in data:
+            time.sleep(0.9)
+            if malformed:
+                return loads(b'{"token":')
+        return loads(data)
+
+    monkeypatch.setattr(http_client.json, "loads", slow_loads)
+    started = time.perf_counter()
+    with pytest.raises(http_client.BenchmarkHTTPError) as err:
+        http_client.submit_text(api.url, {"contract_text": PRIVATE}, 0.2)
+    assert time.perf_counter() - started < 0.6
+    assert err.value.category == "timeout"
+
+
+@pytest.mark.parametrize(("mode", "slow_decode", "category"), [
+    ("malformed_poll", True, "timeout"),
+    ("malformed_poll", False, "invalid_response"),
+    ("malformed_terminal", False, "invalid_response"),
+    ("wrong_job", False, "protocol_error"),
+])
+def test_unresolved_poll_stops_batch_and_preserves_previous_attempts(api, tmp_path, monkeypatch,
+                                                                    mode, slow_decode, category):
+    from lexguard_bench import http_client
+    from lexguard_bench.runner import run_profile
+
+    loads = json.loads
+
+    def slow_loads(data):
+        if data == b'{"status":':
+            time.sleep(0.9)
+        return loads(data)
+
+    if slow_decode:
+        monkeypatch.setattr(http_client.json, "loads", slow_loads)
+    api.mode = mode
+    cases, profiles = load_manifest(MANIFEST)
+    rows = run_profile(replace(profiles[0], base_url=api.url), cases, 1, 1, tmp_path, 0.35)
+    assert [row.case_id for row in rows] == ["alpha", "beta"]
+    assert all(row.warmup for row in rows)
+    assert rows[0].completed and rows[1].failure_category == category
+    assert len(api.payloads) == 2
+    raw = json.loads((tmp_path / "raw.json").read_text(encoding="utf-8"))
+    assert raw["metadata"]["stop_reason"] == f"unresolved_warmup_{category}"
+    assert raw["observations"] == [json.loads(row.to_json()) for row in rows]
+    assert len(list(csv.DictReader((tmp_path / "observations.csv").read_text().splitlines()))) == 2
+
+
+@pytest.mark.parametrize(("scheme", "port"), [("http", 80), ("https", 443)])
+def test_default_ports_for_ipv6_literals(api, monkeypatch, scheme, port):
+    from lexguard_bench.http_client import BenchmarkHTTPError, submit_text
+
+    create_connection = socket.create_connection
+    addresses = []
+
+    def connect(address, timeout, source_address):
+        addresses.append(address)
+        if scheme == "https":
+            raise OSError(PRIVATE)
+        return create_connection(("127.0.0.1", int(api.url.rsplit(":", 1)[1])), timeout, source_address)
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    if scheme == "http":
+        assert submit_text("http://[::1]", {"contract_text": PRIVATE}, 1) == "job-1"
+        assert api.hosts == ["[::1]"]
+    else:
+        with pytest.raises(BenchmarkHTTPError) as err:
+            submit_text("https://[::1]", {"contract_text": PRIVATE}, 1)
+        assert err.value.category == "network_error"
+        assert PRIVATE not in str(err.value) and "::1" not in str(err.value)
+    assert addresses == [("::1", port)]
+
+
+@pytest.mark.parametrize("url", [f"http://user:{PRIVATE}@[::1]", f"http://[fe80::1%25{PRIVATE}]"])
+def test_rejected_ipv6_authority_is_sanitized(api, url):
+    from lexguard_bench.http_client import submit_text
+
+    with pytest.raises(ValueError) as err:
+        submit_text(url, {"contract_text": PRIVATE}, 1)
+    assert PRIVATE not in str(err.value) and "::1" not in str(err.value)
+    assert not api.requests

@@ -137,14 +137,17 @@ def _payload(case: CorpusCase) -> tuple[dict[str, object], int, str]:
     }, len(text), hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _attempt(base_url: str, payload: dict, timeout_s: float) -> tuple[dict, list[dict], float, str | None]:
+def _attempt(base_url: str, payload: dict, timeout_s: float) -> tuple[dict, list[dict], float, str | None, bool]:
     started = time.perf_counter()
     deadline = started + timeout_s
+    job_id = None
     try:
         job_id = submit_text(base_url, payload, _remaining(deadline))
         job = wait_for_job(base_url, job_id, _remaining(deadline))
     except BenchmarkHTTPError as exc:
-        return {}, [], (time.perf_counter() - started) * 1000, exc.category
+        # A lost or malformed submission reply can hide a job that was accepted.
+        unresolved = job_id is not None or exc.category in {"timeout", "invalid_response", "network_error"}
+        return {}, [], (time.perf_counter() - started) * 1000, exc.category, unresolved
 
     elapsed_ms = (time.perf_counter() - started) * 1000
     failure = "job_failed" if job["status"] == "failed" else None
@@ -154,7 +157,7 @@ def _attempt(base_url: str, payload: dict, timeout_s: float) -> tuple[dict, list
     except BenchmarkHTTPError:
         # The optional replay is outside the measurement and may be unavailable.
         pass
-    return job, events, elapsed_ms, failure
+    return job, events, elapsed_ms, failure, False
 
 
 def _export(output_dir: Path, rows: Sequence[Observation], metadata: dict) -> None:
@@ -204,8 +207,8 @@ def run_profile(
             prefix = f"[{len(rows) + 1}/{total}] {profile.name} {case.case_id} {phase} {repetition}"
             print(prefix, flush=True)
             timestamp = datetime.now(timezone.utc).isoformat()
-            job, events, elapsed_ms, failure = (
-                ({}, [], None, "dry_run") if dry_run else _attempt(profile.base_url, payload, timeout_s)
+            job, events, elapsed_ms, failure, unresolved = (
+                ({}, [], None, "dry_run", False) if dry_run else _attempt(profile.base_url, payload, timeout_s)
             )
             clause_count, stages, statuses = _metrics(job, events)
             server_metadata = _object(_object(job.get("result")).get("metadata"))
@@ -220,9 +223,11 @@ def run_profile(
                 },
             ))
             print(f"  {failure or 'complete'}", flush=True)
-            if warmup and failure == "timeout":
-                stop_reason = "unresolved_warmup_timeout"
-                print("Stopped after a warm-up timeout. The job may still be running on the server.", flush=True)
+            if unresolved:
+                phase_code = "warmup" if warmup else "measured"
+                stop_reason = f"unresolved_{phase_code}_{failure}"
+                print(f"Stopped after an unresolved {phase} attempt. The job may still be running on the server.",
+                      flush=True)
                 break
         if stop_reason:
             break
