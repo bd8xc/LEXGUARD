@@ -3,8 +3,11 @@
 import http.client
 import io
 import json
+import pickle
 import re
 import socket
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -22,11 +25,22 @@ _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TIMEOUT_MESSAGE = "LexGuard exceeded the per-job timeout."
 _Decoded = TypeVar("_Decoded")
 _JSON_CHUNK = 8 * 1024
-_JSON_WHITESPACE = re.compile(r"[ \t\n\r]*")
-_JSON_STRING_RUN = re.compile(r'[^"\\\x00-\x1f]*')
-_JSON_NUMBER_RUN = re.compile(r"[-+0-9.eE]+")
-_SURROGATE_PAIR = re.compile(r"\\u[dD][89a-bA-B][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}")
-_JSON_LITERALS = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
+# Only this isolated child uses the unbounded native decoder/encoder. Input and
+# output travel through pipes, never command-line arguments or temporary files.
+_JSON_DECODER = """
+import json, pickle, sys
+try:
+    data = sys.stdin.buffer.read()
+    if sys.argv[1] == "text":
+        data = data.decode("utf-8", errors="surrogatepass")
+    value = json.loads(data)
+except (ValueError, RecursionError):
+    sys.exit(2)
+# Pickling uses more stack than native JSON decoding at the same nesting depth.
+# Change this only after decoding, retaining the native JSON recursion limit.
+sys.setrecursionlimit(10000)
+pickle.dump(value, sys.stdout.buffer, protocol=4)
+"""
 
 
 class BenchmarkHTTPError(Exception):
@@ -162,106 +176,72 @@ def _request(url: str, deadline: float, limit: int, content_type: str,
     return decoded
 
 
-class _LargeJSON:
-    """Parse containers incrementally while bounding work delegated to the native decoder."""
+class _DeadlineUnpickler(pickle._Unpickler):
+    """Rebuild the trusted child's JSON value without a GIL-holding native load.
 
-    def __init__(self, text: str, deadline: float):
-        self.text = text
+    The stdlib Python implementation is an iterative stack machine. Checking each
+    opcode also covers reads served from pickle's internal frame buffer. Native
+    pickle.loads would reintroduce the whole-document deadline overrun here.
+    """
+
+    def __init__(self, data: bytes, deadline: float):
+        super().__init__(io.BytesIO(data))
         self.deadline = deadline
-        self.end = len(text)
 
-    def _space(self, index: int) -> int:
-        while index < self.end:
-            _remaining(self.deadline)
-            limit = min(index + _JSON_CHUNK, self.end)
-            index = _JSON_WHITESPACE.match(self.text, index, limit).end()
-            if index < limit:
-                break
-        return index
+    def find_class(self, module, name):
+        raise ValueError("Unexpected non-JSON value from decoder.")
 
-    def _string(self, index: int) -> tuple[str, int]:
-        chunks = []
-        pieces = []
-        while index < self.end:
-            _remaining(self.deadline)
-            limit = min(index + _JSON_CHUNK, self.end)
-            end = _JSON_STRING_RUN.match(self.text, index, limit).end()
-            if end > index:
-                pieces.append(self.text[index:end])
-            index = end
-            if index < limit:
-                char = self.text[index]
-                if char == '"':
-                    chunks.append("".join(pieces))
-                    return "".join(chunks), index + 1
-                if char != "\\":
-                    break
-                pair = _SURROGATE_PAIR.match(self.text, index)
-                end = pair.end() if pair else index + (6 if self.text[index + 1:index + 2] == "u" else 2)
-                pieces.append(json.loads('"' + self.text[index:end] + '"'))
-                index = end
-            if len(pieces) >= 256:
-                chunks.append("".join(pieces))
-                pieces.clear()
-        raise ValueError("Invalid JSON string.")
 
-    def _container(self, index: int, mapping: bool) -> tuple[object, int]:
-        closing = "}" if mapping else "]"
-        values = {} if mapping else []
-        index = self._space(index)
-        if self.text[index:index + 1] == closing:
-            return values, index + 1
-        while index < self.end:
-            if mapping:
-                if self.text[index:index + 1] != '"':
-                    break
-                key, index = self._string(index + 1)
-                index = self._space(index)
-                if self.text[index:index + 1] != ":":
-                    break
-                value, index = self._value(self._space(index + 1))
-                values[key] = value
-            else:
-                value, index = self._value(index)
-                values.append(value)
-            index = self._space(index)
-            delimiter = self.text[index:index + 1]
-            if delimiter == closing:
-                return values, index + 1
-            if delimiter != ",":
-                break
-            index = self._space(index + 1)
-        raise ValueError("Invalid JSON container.")
+def _checked_opcode(operation):
+    def checked(unpickler):
+        _remaining(unpickler.deadline)
+        return operation(unpickler)
+    return checked
 
-    def _value(self, index: int) -> tuple[object, int]:
-        _remaining(self.deadline)
-        char = self.text[index:index + 1]
-        if char == '"':
-            return self._string(index + 1)
-        if char in ("{", "["):
-            return self._container(index + 1, char == "{")
-        for literal in _JSON_LITERALS:
-            if self.text.startswith(literal, index):
-                return json.loads(literal), index + len(literal)
-        limit = min(index + _JSON_CHUNK, self.end)
-        number = _JSON_NUMBER_RUN.match(self.text, index, limit)
-        if number and (number.end() < limit or limit == self.end):
-            return json.loads(number[0]), number.end()
-        raise ValueError("Invalid or oversized JSON scalar.")
 
-    def parse(self) -> object:
-        value, index = self._value(self._space(0))
-        if self._space(index) != self.end:
-            raise ValueError("Unexpected extra JSON data.")
-        return value
+_DeadlineUnpickler.dispatch = {
+    opcode: _checked_opcode(operation)
+    for opcode, operation in pickle._Unpickler.dispatch.items()
+}
 
 
 def _loads(data: bytes | str, deadline: float) -> object:
+    _remaining(deadline)
     if len(data) <= _JSON_CHUNK:
         return json.loads(data)
-    if isinstance(data, bytes):
-        data = data.decode(json.detect_encoding(data), errors="surrogatepass")
-    return _LargeJSON(data, deadline).parse()
+    kind = "text" if isinstance(data, str) else "bytes"
+    if isinstance(data, str):
+        data = data.encode("utf-8", errors="surrogatepass")
+    _remaining(deadline)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-X", f"int_max_str_digits={sys.get_int_max_str_digits()}",
+             "-c", _JSON_DECODER, kind],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        _remaining(deadline)
+        raise BenchmarkHTTPError("unavailable", "Could not start the JSON decoder.") from None
+    try:
+        try:
+            output, _ = process.communicate(data, timeout=_remaining(deadline))
+        except subprocess.TimeoutExpired:
+            raise BenchmarkHTTPError("timeout", _TIMEOUT_MESSAGE) from None
+        _remaining(deadline)
+        if process.returncode == 2:
+            raise ValueError("Invalid JSON.")
+        if process.returncode != 0:
+            raise BenchmarkHTTPError("unavailable", "The JSON decoder could not finish.")
+        decoded = _DeadlineUnpickler(output, deadline).load()
+        _remaining(deadline)
+        return decoded
+    finally:
+        # Cleanup stays in the exchange worker, so process/pipe teardown cannot
+        # extend the caller's deadline. Reap the child on success and failure.
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
 
 
 def _decode_json(data: bytes, deadline: float) -> dict[str, object]:

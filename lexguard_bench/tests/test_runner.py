@@ -1,11 +1,12 @@
 import csv
 import json
+import pickle
 import socket
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ PRIVATE = "private-contract-and-provider-secret"
 
 @pytest.fixture
 def api():
-    state = SimpleNamespace(requests=[], payloads=[], hosts=[], polls=0, mode="complete")
+    state = SimpleNamespace(requests=[], payloads=[], hosts=[], polls=0, mode="complete", responses={})
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -62,6 +63,13 @@ def api():
 
         def do_GET(self):
             state.requests.append(self.path)
+            if self.path in state.responses:
+                content_type, data = state.responses[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.path == "/api/jobs/job-1/events":
                 if state.mode == "no_events":
                     self.send(404, {"detail": PRIVATE})
@@ -441,6 +449,129 @@ def test_large_json_preserves_lexguard_response_fields(api, monkeypatch):
     assert 128_000 < len(response) < 32 * 1024 * 1024
     monkeypatch.setattr(http_client, "_read_response", lambda *args: response)
     assert http_client.wait_for_job(api.url, "job-1", 2)["result"] == result
+
+
+@pytest.mark.parametrize("source", ["poll", "events"])
+@pytest.mark.parametrize("token", [
+    "0." + "1" * 10000,
+    "1e+" + "0" * 10000 + "1",
+    "-" + "9" * 10000 + ".0",
+], ids=["fraction", "exponent", "overflow"])
+def test_large_json_accepts_long_numeric_tokens(api, source, token):
+    from lexguard_bench.http_client import replay_progress, wait_for_job
+
+    response = ('{"status":"complete","result":{"number":' + token + '}}').encode()
+    expected = json.loads(response)["result"]["number"]
+    if source == "poll":
+        api.responses["/api/jobs/job-1"] = ("application/json", response)
+        decoded = wait_for_job(api.url, "job-1", 2)
+    else:
+        api.responses["/api/jobs/job-1/events"] = ("text/event-stream", b"data: " + response + b"\n\n")
+        decoded, = replay_progress(api.url, "job-1", 2)
+    assert decoded["result"]["number"] == expected
+
+
+@pytest.mark.parametrize("source", ["poll", "events"])
+def test_large_json_accepts_native_supported_nesting(api, source):
+    from lexguard_bench.http_client import replay_progress, wait_for_job
+
+    response = ('{"status":"complete","result":{"nested":' + '[' * 600 + '42' + ']' * 600
+                + ',"padding":"' + 'p' * 9000 + '"}}').encode()
+    json.loads(response)  # Native JSON decoding accepts this nesting depth.
+    if source == "poll":
+        api.responses["/api/jobs/job-1"] = ("application/json", response)
+        decoded = wait_for_job(api.url, "job-1", 2)
+    else:
+        api.responses["/api/jobs/job-1/events"] = ("text/event-stream", b"data: " + response + b"\n\n")
+        decoded, = replay_progress(api.url, "job-1", 2)
+    nested = decoded["result"]["nested"]
+    for _ in range(600):
+        assert isinstance(nested, list) and len(nested) == 1
+        nested = nested[0]
+    assert nested == 42
+    assert decoded["result"]["padding"] == "p" * 9000
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_large_json_preserves_native_byte_encodings(api, encoding):
+    from lexguard_bench.http_client import wait_for_job
+
+    result = {"text": "\U0001f600" * 9000}
+    response = json.dumps({"status": "complete", "result": result}, ensure_ascii=False).encode(encoding)
+    api.responses["/api/jobs/job-1"] = ("application/json", response)
+    assert wait_for_job(api.url, "job-1", 2)["result"] == result
+
+
+@pytest.mark.parametrize("source", ["poll", "events"])
+def test_large_malformed_json_is_sanitized_or_skipped(api, source):
+    from lexguard_bench.http_client import BenchmarkHTTPError, replay_progress, wait_for_job
+
+    response = ('{"private":"' + PRIVATE * 500 + '","bad":1e+}').encode()
+    if source == "poll":
+        api.responses["/api/jobs/job-1"] = ("application/json", response)
+        with pytest.raises(BenchmarkHTTPError) as err:
+            wait_for_job(api.url, "job-1", 2)
+        assert err.value.category == "invalid_response"
+        assert PRIVATE not in str(err.value)
+    else:
+        api.responses["/api/jobs/job-1/events"] = (
+            "text/event-stream", b"data: " + response + b'\n\ndata: {"stage":"cl"}\n\n',
+        )
+        assert replay_progress(api.url, "job-1", 2) == [{"stage": "cl"}]
+
+
+def test_large_json_decoder_child_is_reaped_after_timeout(api, monkeypatch):
+    from lexguard_bench import http_client
+
+    spawned = Event()
+    children = []
+    popen = http_client.subprocess.Popen
+
+    def start_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        spawned.set()
+        return child
+
+    monkeypatch.setattr(http_client.subprocess, "Popen", start_child)
+    monkeypatch.setattr(http_client, "_JSON_DECODER", "import time; time.sleep(10)")
+    api.responses["/api/jobs/job-1"] = ("application/json", b" " * 9000 + b"{}")
+    started = time.perf_counter()
+    with pytest.raises(http_client.BenchmarkHTTPError) as err:
+        http_client.wait_for_job(api.url, "job-1", 0.2)
+    assert err.value.category == "timeout"
+    assert time.perf_counter() - started < 0.6
+    assert spawned.wait(1)
+    assert children[0].wait(timeout=1) != 0
+
+
+def test_large_json_result_reconstruction_obeys_deadline():
+    from lexguard_bench import http_client
+
+    # Exercise the IPC reconstruction independently of child startup/JSON work.
+    data = pickle.dumps({"rows": [{"x": 1} for _ in range(200_000)]}, protocol=4)
+    started = time.perf_counter()
+    with pytest.raises(http_client.BenchmarkHTTPError) as err:
+        http_client._DeadlineUnpickler(data, started + 0.05).load()
+    assert err.value.category == "timeout"
+    assert time.perf_counter() - started < 0.3
+
+
+@pytest.mark.parametrize("failure", ["startup", "child_exit"])
+def test_large_json_decoder_failure_is_sanitized(api, monkeypatch, failure):
+    from lexguard_bench import http_client
+
+    if failure == "startup":
+        def unavailable(*args, **kwargs):
+            raise OSError(PRIVATE)
+        monkeypatch.setattr(http_client.subprocess, "Popen", unavailable)
+    else:
+        monkeypatch.setattr(http_client, "_JSON_DECODER", f"raise RuntimeError({PRIVATE!r})")
+    api.responses["/api/jobs/job-1"] = ("application/json", b" " * 9000 + b"{}")
+    with pytest.raises(http_client.BenchmarkHTTPError) as err:
+        http_client.wait_for_job(api.url, "job-1", 2)
+    assert err.value.category == "unavailable"
+    assert PRIVATE not in str(err.value)
 
 
 @pytest.mark.parametrize("status", [408, 502, 504])
