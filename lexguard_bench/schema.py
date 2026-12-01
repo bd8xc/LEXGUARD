@@ -28,9 +28,9 @@ _METADATA_PATTERNS = {
     "contract_sha256": r"[0-9a-f]{64}",
 }
 
-_PROFILES = {"ollama-cpu", "ollama-gpu", "groq"}
+_CREDENTIAL_PREFIX = re.compile(r"(?:^|[._-])(?:gsk[-_]|sk[-_]|api[-_]?key[-_])", re.IGNORECASE)
+_DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _AGENTS = {"cr", "cl", "coi", "le"}
-_STAGES = _AGENTS | {"extract", "segment", "rag", "llm", "report"}
 _AGENT_STATUSES = {"complete", "incomplete", "unavailable", "skipped", "unknown"}
 _FAILURE_CATEGORIES = {
     "dry_run", "http_error", "invalid_response", "job_failed", "network_error",
@@ -43,7 +43,9 @@ _METADATA_CODES = {
 
 
 def _hostname(value: str) -> str | None:
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", value):
+    if _CREDENTIAL_PREFIX.search(value):
+        return None
+    if len(value.rstrip(".")) <= 253 and re.fullmatch(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*\.?", value):
         return value.lower()
     try:
         address = ipaddress.IPv6Address(value)
@@ -75,7 +77,7 @@ class BenchmarkProfile:
     base_url: str
 
     def __post_init__(self) -> None:
-        _require_text(self.name, "name")
+        _require_identifier(self.name, "name")
         _require_text(self.label, "label")
         _require_text(self.base_url, "base_url")
         try:
@@ -105,7 +107,8 @@ class CorpusCase:
     clause_deviation_score: float
 
     def __post_init__(self) -> None:
-        for name in ("case_id", "path", "client_entity", "counterparty_entity"):
+        _require_identifier(self.case_id, "case_id")
+        for name in ("path", "client_entity", "counterparty_entity"):
             _require_text(getattr(self, name), name)
         if not isinstance(self.additional_entities, list) or len(self.additional_entities) > 13:
             raise ValueError("additional_entities must be a list of at most 13 names")
@@ -136,16 +139,8 @@ class Observation:
     metadata: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        for name in ("run_id", "case_id"):
-            value = getattr(self, name)
-            if (
-                not isinstance(value, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value)
-                or value.lower().startswith(("gsk_", "sk-"))
-            ):
-                raise ValueError(f"{name} must be a short benchmark identifier")
-        if not isinstance(self.profile, str) or self.profile not in _PROFILES:
-            raise ValueError("profile must be a supported benchmark profile")
+        for name in ("run_id", "case_id", "profile"):
+            _require_identifier(getattr(self, name), name)
         for name in ("warmup", "completed"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -158,17 +153,15 @@ class Observation:
             if not isinstance(getattr(self, name), dict):
                 raise ValueError(f"{name} must be an object")
 
-        stages = {}
         for name, duration in self.stage_ms.items():
+            _require_identifier(name, "stage_ms stage name")
             _require_duration(duration, "stage_ms")
-            if name in _STAGES:
-                stages[name] = duration
         statuses = {}
         for name, status in self.agent_statuses.items():
             agent = _known_code(name, _AGENTS)
             if agent is not None:
                 statuses[agent] = _known_code(status, _AGENT_STATUSES) or "unknown"
-        object.__setattr__(self, "stage_ms", stages)
+        object.__setattr__(self, "stage_ms", self.stage_ms.copy())
         object.__setattr__(self, "agent_statuses", statuses)
         if self.failure_category is not None:
             category = _known_code(self.failure_category, _FAILURE_CATEGORIES)
@@ -231,6 +224,15 @@ def _sanitize_metadata(metadata: dict[str, object]) -> dict[str, object]:
 def _require_count(value: object, name: str) -> None:
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_identifier(value: object, name: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+        or _CREDENTIAL_PREFIX.search(value)
+    ):
+        raise ValueError(f"{name} must be a short benchmark identifier")
 
 
 def _require_duration(value: object, name: str) -> None:

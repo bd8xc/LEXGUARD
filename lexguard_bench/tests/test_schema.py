@@ -193,7 +193,6 @@ def test_observation_drops_sensitive_values_from_known_and_unknown_fields(observ
         completed=False,
         failure_category={"message": url, "body": contract},
         agent_statuses={"cr": contract, "cl": {"detail": key}, "COI": " Unavailable ", key: "complete"},
-        stage_ms={"cr": 80, key: 1},
         metadata={"provider": contract, "model": key, "platform": contract, "api_url": url},
     )
     observation = Observation.from_json(json.dumps(observation_record))
@@ -232,6 +231,8 @@ def test_observation_export_rechecks_mutable_maps(observation_record):
     [
         ("run_id", "https://demo:credential-probe@bench.example"),
         ("run_id", "gsk_SyntheticProbeKey123"),
+        ("run_id", "api_key_SyntheticProbe123"),
+        ("run_id", "run-SK-proj-SyntheticProbe123"),
         ("profile", "gsk_SyntheticProbeKey123"),
         ("case_id", "Reserved synthetic contract body"),
         ("case_id", "sk-proj-SyntheticProbeKey123"),
@@ -242,6 +243,50 @@ def test_observation_rejects_unsafe_identifiers(observation_record, field, value
     with pytest.raises(ValueError, match=field) as error:
         Observation(**observation_record)
     assert value not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"api_host": "sk-SyntheticProbe123"},
+        {"api_host": "sk-SyntheticProbe123.bench.example"},
+        {"api_url": "https://SK-SyntheticProbe123.bench.example:8443"},
+    ],
+)
+def test_observation_omits_credential_shaped_api_hosts(observation_record, metadata):
+    observation_record["metadata"] = metadata
+    encoded = Observation(**observation_record).to_json()
+    assert "syntheticprobe123" not in encoded.lower()
+    assert "api_host" not in json.loads(encoded)["metadata"]
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1", "bench-api.example"])
+def test_observation_preserves_benchmark_ids_and_api_hosts(observation_record, host):
+    observation_record.update(run_id="run_2026-12-01T010203Z", metadata={"api_host": host})
+    observation = Observation.from_json(Observation(**observation_record).to_json())
+    assert observation.run_id == "run_2026-12-01T010203Z"
+    assert observation.metadata["api_host"] == host
+
+
+def test_observation_accepts_custom_benchmark_profile(observation_record):
+    profile = BenchmarkProfile("custom-gpu-lab", "Custom GPU Lab", "http://bench-api.example")
+    observation_record["profile"] = profile.name
+    observation = Observation.from_json(Observation(**observation_record).to_json())
+    assert observation.profile == profile.name
+
+
+def test_observation_preserves_custom_stage_timings(observation_record):
+    observation_record["stage_ms"] = {"cr": 80, "queue_wait": 0, "server.report": 12.5}
+    observation = Observation.from_json(Observation(**observation_record).to_json())
+    assert observation.stage_ms == {"cr": 80, "queue_wait": 0, "server.report": 12.5}
+
+
+@pytest.mark.parametrize("stage_name", ["", "raw probe error body", "gsk_SyntheticProbeKey123"])
+def test_observation_rejects_unsafe_stage_names(observation_record, stage_name):
+    observation_record["stage_ms"] = {stage_name: 80}
+    with pytest.raises(ValueError, match="stage_ms") as error:
+        Observation(**observation_record)
+    assert stage_name == "" or stage_name not in str(error.value)
 
 
 @pytest.mark.parametrize(
