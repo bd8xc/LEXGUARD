@@ -1,0 +1,10 @@
+Synthetic benchmark agreement between Alpha Org and Alpha Labs.
+
+1. Scope
+Alpha Labs shall deliver a prototype inventory dashboard and a written acceptance checklist within thirty days. Alpha Org shall pay USD 85,000 after confirming that the dashboard meets the checklist.
+
+2. Confidentiality
+Each party shall restrict access to non-public designs and pricing schedules to staff assigned to the prototype. Each party shall return or delete those materials within ten business days after delivery.
+
+3. Liability and governing law
+Each party's aggregate liability is capped at the total fees under this agreement. The agreement expires on acceptance without automatic renewal. Indian law governs the agreement, and courts in New Delhi have exclusive jurisdiction.

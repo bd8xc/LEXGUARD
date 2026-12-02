@@ -12,6 +12,7 @@ from neo4j import GraphDatabase, unit_of_work
 from dotenv import load_dotenv
 from pathlib import Path
 from .domain import Edge, ENTITY_RELATIONSHIPS, TRAVERSABLE_RELATIONSHIPS, entity_key, entity_match_key
+from .domain import TRIGGERS
 
 
 class GraphQueryError(RuntimeError):
@@ -127,6 +128,84 @@ class LexGraph:
         with self.driver.session(database=self.database) as session:
             return session.execute_write(write)
 
+    def add_relationship(self, source: str, target: str, relationship_type: str,
+                         severity: str, evidence: str = "", verified: bool = False):
+        """Add one explicitly supplied relationship without replacing graph data."""
+        source_name, target_name = str(source).strip(), str(target).strip()
+        kind = str(relationship_type).strip().upper()
+        level = str(severity).strip().upper()
+        if not source_name or not target_name or entity_key(source_name) == entity_key(target_name):
+            raise ValueError("Relationship endpoints must be two different non-empty entities")
+        if kind not in ENTITY_RELATIONSHIPS:
+            if not kind or len(kind) > 64 or not kind.replace("_", "").isalnum() or not kind[0].isalpha():
+                raise ValueError("Relationship type is invalid")
+        if level not in {"LOW", "MEDIUM", "HIGH", "NONE"}:
+            raise ValueError("Severity must be LOW, MEDIUM, HIGH, or NONE")
+        if kind in TRIGGERS and level != TRIGGERS[kind]:
+            raise ValueError(f"{kind} has configured severity {TRIGGERS[kind]}")
+        if not isinstance(verified, bool) or len(evidence) > 2000:
+            raise ValueError("Evidence is invalid")
+        source_key, target_key = entity_key(source_name), entity_key(target_name)
+
+        @unit_of_work(timeout=self.timeout)
+        def write(tx):
+            tx.run("MERGE (a:COIEntity {key:$key}) ON CREATE SET a.name=$name, a.label='Entity' "
+                   "SET a.match_key=$match_key",
+                   key=source_key, name=source_name, match_key=entity_match_key(source_name)).consume()
+            tx.run("MERGE (b:COIEntity {key:$key}) ON CREATE SET b.name=$name, b.label='Entity' "
+                   "SET b.match_key=$match_key",
+                   key=target_key, name=target_name, match_key=entity_match_key(target_name)).consume()
+            tx.run("MATCH (a:COIEntity {key:$source}), (b:COIEntity {key:$target}) "
+                   "MERGE (a)-[r:COI_RELATES_TO {doc_id:'MANUAL_UI', clause_id:'MANUAL_RELATIONSHIP', type:$type}]->(b) "
+                   "SET r.severity=$severity, r.verified=$verified, r.evidence=$evidence, r.updated_at=datetime()",
+                   source=source_key, target=target_key, type=kind, severity=level,
+                   verified=verified, evidence=evidence).consume()
+            return {"status": "complete", "source": source_name, "target": target_name,
+                    "type": kind, "severity": level, "verified": verified}
+        with self.driver.session(database=self.database) as session:
+            return session.execute_write(write)
+
+    def neighborhood(self, names: list[str], *, max_hops: int = 2,
+                     max_nodes: int = 100, max_edges: int = 200):
+        requested = [str(name).strip() for name in names if str(name).strip()]
+        if not requested or max_hops < 1 or max_hops > 3:
+            raise ValueError("At least one entity and max_hops 1-3 are required")
+        keys = [entity_key(name) for name in dict.fromkeys(requested)]
+        edges, seen_edges, frontier, seen_nodes = [], set(), list(keys), set(keys)
+        unresolved = set(keys)
+        with self.driver.session(database=self.database) as session:
+            with session.begin_transaction(timeout=self.timeout) as tx:
+                records = list(tx.run("MATCH (e:COIEntity) WHERE e.key IN $keys OR e.match_key IN $matches "
+                    "RETURN e.key AS key, e.name AS name", keys=keys,
+                    matches=list(dict.fromkeys(entity_match_key(name) for name in requested))))
+                resolved = {record["key"]: record["name"] for record in records}
+                unresolved -= set(resolved)
+                for _ in range(max_hops):
+                    if not frontier or len(seen_nodes) >= max_nodes or len(edges) >= max_edges:
+                        break
+                    next_frontier = []
+                    for key in frontier:
+                        rows = list(tx.run("MATCH (a:COIEntity {key:$key})-[r:COI_RELATES_TO]-(b:COIEntity) "
+                            "RETURN a.key AS source, a.name AS source_name, b.key AS target, b.name AS target_name, "
+                            "r.type AS type, coalesce(r.severity,'NONE') AS severity, coalesce(r.verified,false) AS verified, "
+                            "coalesce(r.evidence,'') AS evidence LIMIT $limit", key=key, limit=max_edges + 1))
+                        for row in rows:
+                            edge_key = (*sorted((row["source"], row["target"])), row["type"])
+                            if edge_key not in seen_edges:
+                                seen_edges.add(edge_key); edges.append(dict(row))
+                            for node_key, node_name in ((row["source"], row["source_name"]), (row["target"], row["target_name"])):
+                                if node_key not in seen_nodes and len(seen_nodes) < max_nodes:
+                                    seen_nodes.add(node_key); resolved[node_key] = node_name; next_frontier.append(node_key)
+                            if len(edges) >= max_edges:
+                                break
+                        if len(edges) >= max_edges:
+                            break
+                    frontier = next_frontier
+                nodes = [{"key": key, "name": resolved.get(key, key)} for key in seen_nodes if key in resolved]
+                return {"nodes": nodes, "edges": edges[:max_edges],
+                        "unresolved_entities": [name for name in requested if entity_key(name) in unresolved],
+                        "truncated": len(edges) > max_edges or len(seen_nodes) >= max_nodes}
+
 
 class GraphView:
     def __init__(self, tx):
@@ -138,7 +217,8 @@ class GraphView:
         match_keys = list(dict.fromkeys(entity_match_key(name) for name in requested))
         records = list(self.tx.run(
             "MATCH (e:COIEntity) WHERE (e.key IN $keys OR e.match_key IN $match_keys) "
-            "AND EXISTS { MATCH (e)-[:EXTRACTED_FROM]->(:COIClause) } "
+            "AND (EXISTS { MATCH (e)-[:EXTRACTED_FROM]->(:COIClause) } "
+            "OR EXISTS { MATCH (e)-[:COI_RELATES_TO]-() }) "
             "RETURN e.key AS key, e.name AS name",
             keys=exact_keys, match_keys=match_keys,
         ))

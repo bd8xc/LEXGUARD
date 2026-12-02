@@ -224,6 +224,7 @@ __marimo__/
 !graph_manager.py
 !compose.yaml
 !synthetic_graph.py
+!demo.py
 
 # Keep COI test coverage
 !test_conflict_agent.py

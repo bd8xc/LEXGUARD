@@ -382,10 +382,12 @@ function contributionPlot(explanation) {
   return box;
 }
 function renderCoi(coi) {
-  const value = coi || {}, report = value.report || {}, article = card("Conflict of interest", "01 / COI", value.status);
+  const value = coi || {}, report = value.report || {};
+  const noPath = report.conflict_flag === 0 && value.status === "unknown" && !report.conflict_detected;
+  const article = card("Conflict of interest", "01 / COI", noPath ? "complete" : value.status);
   const metrics = node("div", "submetric-row");
-  metric(metrics, "GRAPH CONFLICT", value.status === "complete" ? (report.conflict_detected ? "Detected" : "Not found") : "Undetermined");
-  metric(metrics, "SEVERITY", report.severity);
+  metric(metrics, "GRAPH CONFLICT", noPath ? "No path found" : value.status === "complete" ? (report.conflict_detected ? "Detected" : "Not found") : "Undetermined");
+  metric(metrics, "SEVERITY", noPath ? "SAFE" : report.severity);
   article.append(metrics);
   if (value.reason) article.append(node("p", "", value.reason));
   if (report.skipped_reason) article.append(node("p", "", "Graph check: " + report.skipped_reason.replaceAll("_", " ")));
@@ -393,11 +395,50 @@ function renderCoi(coi) {
   if (unresolved.length) article.append(node("p", "", "Names not found in Neo4j: " + unresolved.join(", ")));
   if (value.method) article.append(node("p", "", value.method));
   const findings = list(report.findings);
-  if (findings.length) details(article, "Graph findings (" + findings.length + ")", findings.map(item =>
-    list(item.path).join(" → ") + " · " + text(item.severity) + " · " +
-    (item.verified ? "Verified" : "Unverified") + " · " +
-    list(item.evidence).map(evidence => text(evidence.evidence, evidence.type)).join("; ")
-  ));
+  if (findings.length) {
+    const findingsBox = node("details", "coi-findings");
+    const summary = node("summary", "", "Graph findings (" + findings.length + ")");
+    const findingList = node("div", "coi-finding-list");
+    const evidenceBySource = new Map();
+    findings.forEach((item, index) => {
+      const row = node("section", "coi-finding");
+      const heading = node("div", "coi-finding-heading");
+      const severity = text(item.severity, "Unknown");
+      add(heading,
+        node("span", "risk-tag " + severity.toLowerCase(), severity),
+        node("span", "coi-verification", item.verified ? "Verified path" : "Unverified path"),
+        node("span", "coi-finding-index", "Path " + (index + 1)));
+      const path = list(item.path).map((part, partIndex) => String(part)
+        .split(partIndex % 2 ? "_" : " ")
+        .filter(Boolean)
+        .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+        .join(" "));
+      add(row, heading, node("p", "coi-path", path.join("  →  ")));
+      findingList.append(row);
+
+      list(item.evidence).forEach(record => {
+        const evidenceText = text(record.evidence, "");
+        const sourceKey = [record.doc_id, record.clause_id, evidenceText].join("|");
+        if (evidenceText && !evidenceBySource.has(sourceKey)) evidenceBySource.set(sourceKey, record);
+      });
+    });
+    add(findingsBox, summary, findingList);
+    if (evidenceBySource.size) {
+      const evidenceBox = node("details", "coi-evidence");
+      const evidenceSummary = node("summary", "", "Supporting evidence (" + evidenceBySource.size + " unique record" + (evidenceBySource.size === 1 ? "" : "s") + ")");
+      const evidenceList = node("div", "coi-evidence-list");
+      evidenceBySource.forEach(record => {
+        const source = node("section", "coi-evidence-record");
+        const provenance = [record.clause_id, record.doc_id].filter(Boolean).join(" · ");
+        if (provenance) source.append(node("p", "coi-evidence-provenance", provenance.replaceAll("_", " ")));
+        source.append(node("p", "coi-evidence-text", record.evidence));
+        evidenceList.append(source);
+      });
+      add(evidenceBox, evidenceSummary, evidenceList);
+      findingsBox.append(evidenceBox);
+    }
+    article.append(findingsBox);
+  }
   return article;
 }
 function renderCr(cr) {
@@ -415,6 +456,8 @@ function renderCr(cr) {
       clause.append(heading);
       const lines = [
         ["LegalBERT prediction", model.prediction],
+        ["LLM prediction", analysis.assessed_risk],
+        ["LLM status", item.llm_status],
         ["Raw model score (uncalibrated)", Number.isFinite(model.model_score) ? (model.model_score * 100).toFixed(2) + "%" : null],
         ["Class scores", Object.entries(model.class_scores || {}).map(([name, score]) => name + ": " + (Number(score) * 100).toFixed(2) + "%").join("; ")],
         ["Summary", analysis.summary],
@@ -453,9 +496,39 @@ function renderCl(cl) {
   const counts = report.summary || {};
   if (Object.keys(counts).length) details(article, "Summary counts", Object.entries(counts).map(([name, count]) => name.replaceAll("_", " ") + ": " + count));
   const findings = list(report.findings);
-  if (findings.length) details(article, "Sensitive findings", findings.map(item =>
-    text(item.type) + " · " + text(item.sensitivity) + " · " + text(item.category) +
-    " · " + text(item.value) + " · clause " + text(item.clause_id) + " · " + text(item.source)));
+  if (findings.length) {
+    const findingsBox = node("details", "cl-findings");
+    const summary = node("summary", "", "Sensitive findings (" + findings.length + ")");
+    const tableWrap = node("div", "cl-table-wrap");
+    const table = node("table", "cl-findings-table");
+    table.setAttribute("aria-label", "All confidentiality findings");
+    const head = node("thead"), headerRow = node("tr");
+    ["Type", "Sensitivity", "Category", "Detected value", "Clause", "Source"].forEach(label =>
+      headerRow.append(node("th", "", label)));
+    head.append(headerRow);
+    const body = node("tbody");
+    const sensitivityOrder = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, CONTEXT_DEPENDENT: 4 };
+    findings.slice().sort((left, right) =>
+      (sensitivityOrder[text(left.sensitivity).toUpperCase()] ?? 5) -
+      (sensitivityOrder[text(right.sensitivity).toUpperCase()] ?? 5)
+    ).forEach(item => {
+      const row = node("tr");
+      const sensitivity = text(item.sensitivity, "Unknown");
+      row.append(node("td", "cl-table-type", text(item.type, "Finding")));
+      const level = node("td");
+      level.append(node("span", "risk-tag " + sensitivity.toLowerCase(), sensitivity));
+      row.append(level,
+        node("td", "", text(item.category, "—")),
+        node("td", "cl-table-value", text(item.value, "—")),
+        node("td", "", text(item.clause_id, "—")),
+        node("td", "", text(item.source, "—")));
+      body.append(row);
+    });
+    table.append(head, body);
+    tableWrap.append(table);
+    add(findingsBox, summary, tableWrap);
+    article.append(findingsBox);
+  }
   const activities = list(report.processing_activity);
   if (activities.length) details(article, "Processing activity", activities.map(item =>
     text(item.activity, item.type) + " · " + text(item.value) + " · clause " + text(item.clause_id)));
@@ -491,7 +564,10 @@ function renderReport(result, jobId) {
   $("#result-content").hidden = false;
   $("#download-result").hidden = false;
   $("#report-id").textContent = "REVIEW / " + text(result.document?.file_name, "CONTRACT");
-  const statuses = result.agent_statuses || {};
+  const rawStatuses = result.agent_statuses || {};
+  const coiReport = result.coi?.report || {};
+  const coiNoPath = rawStatuses.COI === "unknown" && coiReport.conflict_flag === 0 && !coiReport.conflict_detected;
+  const statuses = { ...rawStatuses, COI: coiNoPath ? "complete" : rawStatuses.COI };
   const completedCount = ["CR", "CL", "COI", "LE"].filter(key => statuses[key] === "complete").length;
   const complete = completedCount === 4;
   $("#report-subtitle").textContent = complete ? "All four agents completed. Findings still require human review." : "One or more checks were unavailable or skipped. Inspect each status below.";
@@ -525,6 +601,33 @@ function downloadJson(value, name) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
   const link = node("a"); link.href = url; link.download = name; document.body.append(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function setupCoiExtras(form) {
+  const anchor = form.querySelector('[name="additional_entities"]')?.closest("label");
+  if (!anchor || document.querySelector(".manual-relationship")) return;
+  const panel = document.createElement("details"); panel.className = "manual-relationship";
+  panel.innerHTML = `<summary>Add a graph relationship manually</summary><p class="field-help">This writes only the relationship you explicitly provide. Contract text never creates graph edges.</p><div class="fields-grid"><label class="field"><span>Source entity</span><input name="relationship_source" maxlength="200" placeholder="e.g. Alpha Org"></label><label class="field"><span>Target entity</span><input name="relationship_target" maxlength="200" placeholder="e.g. Beta Labs"></label></div><div class="fields-grid"><label class="field"><span>Relationship type</span><select name="relationship_type"><option value="">Select…</option><optgroup label="HIGH"><option value="LITIGATING_AGAINST">LITIGATING_AGAINST — HIGH</option></optgroup><optgroup label="MEDIUM"><option value="DISPUTE_WITH">DISPUTE_WITH — MEDIUM</option><option value="COMPETES_WITH">COMPETES_WITH — MEDIUM</option></optgroup><optgroup label="LOW"><option value="SHARED_DIRECTOR">SHARED_DIRECTOR — LOW</option></optgroup><optgroup label="STRUCTURAL / CONTEXT"><option value="PARTNER_OF">PARTNER_OF</option><option value="SUBSIDIARY_OF">SUBSIDIARY_OF</option><option value="PARENT_OF">PARENT_OF</option><option value="AFFILIATED_WITH">AFFILIATED_WITH</option><option value="CONTRACT_WITH">CONTRACT_WITH</option><option value="BOARD_MEMBER_OF">BOARD_MEMBER_OF</option><option value="OWNS">OWNS</option><option value="CUSTOM">Custom relationship…</option></optgroup></select></label><label class="field custom-relationship-field" hidden><span>Custom type</span><input name="custom_relationship_type" maxlength="58" placeholder="e.g. CUSTOM_REFERRAL"><small>Use letters, numbers, and underscores.</small></label><label class="field custom-relationship-field" hidden><span>Custom severity</span><select name="custom_relationship_severity"><option value="">Select…</option><option value="LOW">LOW</option><option value="MEDIUM">MEDIUM</option><option value="HIGH">HIGH</option><option value="NONE">NONE</option></select></label></div><label class="field"><span>Evidence / source note</span><textarea name="relationship_evidence" maxlength="2000" rows="2" placeholder="Why should this relationship be recorded?"></textarea></label><button class="btn btn-outline" id="add-relationship" type="button">Add relationship</button><p class="form-message" hidden id="relationship-message" role="status"></p>`;
+  anchor.after(panel);
+  const type = panel.querySelector('[name="relationship_type"]'), customFields = [...panel.querySelectorAll(".custom-relationship-field")];
+  type.addEventListener("change", () => customFields.forEach(item => { item.hidden = type.value !== "CUSTOM"; }));
+  panel.querySelector("#add-relationship").addEventListener("click", async () => {
+    const source = panel.querySelector('[name="relationship_source"]').value.trim(), target = panel.querySelector('[name="relationship_target"]').value.trim(), selected = type.value, custom = panel.querySelector('[name="custom_relationship_type"]').value.trim().toUpperCase(), message = panel.querySelector("#relationship-message"), button = panel.querySelector("#add-relationship");
+    const severity = selected === "LITIGATING_AGAINST" ? "HIGH" : selected === "DISPUTE_WITH" || selected === "COMPETES_WITH" ? "MEDIUM" : selected === "SHARED_DIRECTOR" ? "LOW" : selected === "CUSTOM" ? panel.querySelector('[name="custom_relationship_severity"]').value : "NONE";
+    const relationshipType = selected === "CUSTOM" ? (custom.startsWith("CUSTOM_") ? custom : "CUSTOM_" + custom) : selected;
+    if (!source || !target || !selected || (selected === "CUSTOM" && (!custom || !severity))) { message.hidden = false; message.textContent = "Enter both entities, a relationship type, and custom severity where required."; return; }
+    button.disabled = true; message.hidden = true;
+    try { await jsonRequest("/api/tools/relationships", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_entity: source, target_entity: target, relationship_type: relationshipType, severity, evidence: panel.querySelector('[name="relationship_evidence"]').value.trim(), verified: false }) }); message.hidden = false; message.textContent = "Relationship added to the graph. It remains unverified until reviewed."; await loadCoiGraph([source, target]); }
+    catch (failure) { message.hidden = false; message.textContent = failure.message || "Could not add the relationship."; }
+    finally { button.disabled = false; }
+  });
+}
+async function loadCoiGraph(names) {
+  if (!names?.length) return;
+  let output = document.querySelector("#graph-preview");
+  if (!output) { output = document.createElement("section"); output.id = "graph-preview"; output.className = "tool-output graph-preview"; document.querySelector('[data-tool="conflicts"] .tool-output')?.after(output); }
+  output.hidden = false; output.innerHTML = '<div class="report-section-heading"><div><p class="kicker">GRAPH VIEW / COI</p><h2>Connected entities</h2></div></div><div class="graph-preview-content"><p>Loading graph…</p></div>';
+  try { const graph = await jsonRequest("/api/tools/graph", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ entities: names, max_hops: 2, max_nodes: 100, max_edges: 200 }) }); const content = output.querySelector(".graph-preview-content"); content.replaceChildren(); if (!graph.nodes?.length) { content.append(node("p", "", "No graph entities found for these names.")); return; } const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.setAttribute("viewBox", "0 0 800 420"); svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "COI relationship graph"); const points = new Map(), cx = 400, cy = 210, radius = Math.min(170, 70 + graph.nodes.length * 12); graph.nodes.forEach((item, index) => { const angle = index * Math.PI * 2 / graph.nodes.length; points.set(item.key, [cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius]); }); graph.edges.forEach(edge => { const a = points.get(edge.source), b = points.get(edge.target); if (!a || !b) return; const line = document.createElementNS("http://www.w3.org/2000/svg", "line"); line.setAttribute("x1", a[0]); line.setAttribute("y1", a[1]); line.setAttribute("x2", b[0]); line.setAttribute("y2", b[1]); line.setAttribute("class", "graph-edge"); svg.append(line); const label = document.createElementNS("http://www.w3.org/2000/svg", "text"); label.setAttribute("x", (a[0] + b[0]) / 2); label.setAttribute("y", (a[1] + b[1]) / 2); label.setAttribute("class", "graph-edge-label"); label.textContent = edge.type; svg.append(label); }); graph.nodes.forEach(item => { const [x, y] = points.get(item.key); const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle"); circle.setAttribute("cx", x); circle.setAttribute("cy", y); circle.setAttribute("r", "24"); circle.setAttribute("class", "graph-node"); svg.append(circle); const label = document.createElementNS("http://www.w3.org/2000/svg", "text"); label.setAttribute("x", x); label.setAttribute("y", y + 42); label.setAttribute("text-anchor", "middle"); label.setAttribute("class", "graph-node-label"); label.textContent = item.name; svg.append(label); }); content.append(svg); if (graph.unresolved_entities?.length) content.append(node("p", "field-help", "Unresolved: " + graph.unresolved_entities.join(", "))); if (graph.truncated) content.append(node("p", "field-help", "Graph preview truncated at the configured safety limits.")); }
+  catch (failure) { output.querySelector(".graph-preview-content").textContent = failure.message || "Graph preview unavailable."; }
 }
 function resultsInit() {
   if (!$("#result-content")) return;
@@ -663,6 +766,7 @@ function toolInit() {
   if (!form) return;
   const kind = $("[data-tool]")?.dataset.tool;
   let latest = null;
+  if (kind === "conflicts") setupCoiExtras(form);
   if (["clauses", "confidentiality"].includes(kind)) {
     setupExtraction("#tool-file", '[name="contract_text"]');
     $("#load-example")?.addEventListener("click", () => {
@@ -683,12 +787,12 @@ function toolInit() {
     submit.replaceChildren(document.createTextNode("Analyzing…"));
     $("#tool-output").hidden = true;
     latest = null;
-    let url, body;
+    let url, body, values;
     if (kind === "clauses" || kind === "confidentiality") {
       url = "/api/tools/" + kind;
       body = { contract_text: field(form, "contract_text") };
     } else {
-      const values = submitValues(form);
+      values = submitValues(form);
       url = "/api/tools/" + kind;
       body = kind === "conflicts" ? {
         client_entity: values.client_entity, counterparty_entity: values.counterparty_entity,
@@ -703,6 +807,7 @@ function toolInit() {
       if (kind === "clauses") target.append(renderCr(latest));
       if (kind === "confidentiality") target.append(renderCl(latest));
       if (kind === "litigation") add(target, renderCoi(latest.coi), renderLe(latest.le));
+      if (kind === "conflicts") await loadCoiGraph([values.client_entity, values.counterparty_entity, ...String(values.additional_entities || "").split(/[,;\n]+/).map(item => item.trim()).filter(Boolean)]);
       const raw = node("details");
       add(raw, node("summary", "", "View raw response"), node("pre", "raw-output", JSON.stringify(latest, null, 2)));
       target.append(raw);

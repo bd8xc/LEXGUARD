@@ -1,0 +1,43 @@
+{
+  "profiles": [
+    {"name": "ollama-cpu", "label": "Ollama CPU", "base_url": "http://127.0.0.1:8000"},
+    {"name": "ollama-gpu", "label": "Ollama GPU", "base_url": "http://127.0.0.1:8000"},
+    {"name": "groq", "label": "Groq", "base_url": "http://127.0.0.1:8000"}
+  ],
+  "cases": [
+    {
+      "case_id": "alpha",
+      "path": "contract_alpha.txt",
+      "client_entity": "Alpha Org",
+      "counterparty_entity": "Alpha Labs",
+      "additional_entities": [],
+      "le_features": {
+        "deal_size": 85000,
+        "liability_cap": 1.0,
+        "auto_renewal": 0,
+        "jurisdiction_risk": 3,
+        "indemnification_clause": 0,
+        "dispute_history": 0,
+        "governing_law_clarity": 5
+      },
+      "clause_deviation_score": 0.15
+    },
+    {
+      "case_id": "beta",
+      "path": "contract_beta.txt",
+      "client_entity": "Asterion Data Systems Private Limited",
+      "counterparty_entity": "Blackthorn Strategic Services Private Limited",
+      "additional_entities": ["Rohan Mehta", "Kavya Mehta"],
+      "le_features": {
+        "deal_size": 720000,
+        "liability_cap": 0.5,
+        "auto_renewal": 1,
+        "jurisdiction_risk": 6,
+        "indemnification_clause": 1,
+        "dispute_history": 1,
+        "governing_law_clarity": 3
+      },
+      "clause_deviation_score": 0.6
+    }
+  ]
+}

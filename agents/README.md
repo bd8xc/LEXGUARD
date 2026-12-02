@@ -46,7 +46,7 @@ The CLI remains available and prints the same progress events. It asks for a con
 
 ## Synthetic COI fixture
 
-`agents.coi.synthetic_graph` seeds a small fictional graph fixture. Use it only with a disposable development database; its relationships are not legal evidence. It adds or replaces only the named synthetic document, but those facts can still affect searches in that database.
+The separate demo command seeds the configured Neo4j database with 100 fictional companies, 50 fictional people, 123 relationships, and LOW/MEDIUM/HIGH trigger edges. Company names are like `Alpha Org`; person names are like `Anurag Demo`. It then runs one COI example at each severity. Every row is labeled `SYNTHETIC DEMO ONLY`; rerunning replaces the fixture and removes orphaned nodes from the earlier generic fixture.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agents.coi.synthetic_graph
@@ -54,7 +54,7 @@ The CLI remains available and prints the same progress events. It asks for a con
 
 For a no-conflict pipeline smoke test against this fixture, use `Alpha Corp` and `Theta Capital` as the parties and provide all seven LE features plus clause deviation. The entities are present but have no relationship path in this fixture, so COI can return a known no-conflict flag for LE. Other pairs can produce unverified synthetic leads; those correctly remain `unknown` and cannot be passed to LE. The guided-review sample parties `Alpha Org` and `Alpha Labs` are not present in this fixture.
 
-Reports are written to `agents\cr\outputs\` as separate JSON and PDF files. CL-detected sensitive values are masked in exported evidence. The `review_required` field remains true; agent scores are not combined. LE's model was trained using synthetic labels, so its score is not a calibrated real-world litigation probability.
+Reports are written to `agents\cr\outputs\` as separate JSON and PDF files. CL findings show the values detected by that agent; matching values are still masked in shared evidence from other agents. The `review_required` field remains true; agent scores are not combined. LE's model was trained using synthetic labels, so its score is not a calibrated real-world litigation probability.
 
 ## Runtime behavior
 
