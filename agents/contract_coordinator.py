@@ -431,14 +431,18 @@ def _run_coi(doc_id: str, operator_input: dict[str, Any]) -> dict[str, Any]:
 def _run_le(operator_input: dict[str, Any], coi: dict[str, Any]) -> dict[str, Any]:
     report = coi.get("report") or {}
     conflict_flag = report.get("conflict_flag")
-    if coi.get("status") != "complete" or conflict_flag not in (0, 1):
-        return {"status": "skipped", "reason": "LE requires a complete COI analysis with a known conflict flag."}
     features = operator_input.get("le_features") or {}
     missing = [name for name in LE_FEATURES if features.get(name) is None]
     deviation = operator_input.get("clause_deviation_score")
-    if missing or deviation is None:
-        fields = ", ".join(missing + (["clause_deviation_score"] if deviation is None else []))
-        return {"status": "skipped", "reason": f"Missing LE inputs: {fields}."}
+    blockers = []
+    if coi.get("status") != "complete" or conflict_flag not in (0, 1):
+        coi_detail = report.get("skipped_reason") or coi.get("reason") or coi.get("status", "unknown")
+        blockers.append(f"COI must be complete with a known conflict flag ({coi_detail})")
+    missing_fields = missing + (["clause_deviation_score"] if deviation is None else [])
+    if missing_fields:
+        blockers.append(f"missing LE inputs: {', '.join(missing_fields)}")
+    if blockers:
+        return {"status": "skipped", "reason": "LE needs " + "; ".join(blockers) + "."}
     try:
         from agents.le.agent.litigation_agent import LexState, LitigationExposureAgent
 

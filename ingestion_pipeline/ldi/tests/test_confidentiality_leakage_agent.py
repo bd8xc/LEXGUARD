@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 from agents.cl.confidentiality_leakage.agent import ConfidentialityLeakageAgent
 from agents.cl.confidentiality_leakage.classifier import (
     CONTEXT_TYPES,
@@ -11,7 +14,7 @@ from agents.cl.confidentiality_leakage.classifier import (
     sensitivity_for_detection,
 )
 from agents.cl.confidentiality_leakage.detectors.confidential_business_detector import detect_confidential_content
-from agents.cl.confidentiality_leakage.detectors.ner_detector import detect_ner_sensitive_info
+from agents.cl.confidentiality_leakage.detectors.ner_detector import NERDetector, _load_nlp, detect_ner_sensitive_info
 from agents.cl.confidentiality_leakage.detectors.pii_detector import PIIDetector
 from agents.cl.confidentiality_leakage.detectors.processing_activity_detector import ProcessingActivityDetector
 from agents.cl.confidentiality_leakage.detectors.regex_detector import detect_regex_sensitive_info
@@ -108,6 +111,20 @@ def test_ner_rejects_street_names_and_contract_deadlines():
 
 def test_person_ner_detection():
     detections = detect_ner_sensitive_info("John Doe signed the agreement.")
+    assert any(item["type"] == "PERSON" for item in detections)
+
+
+def test_ner_falls_back_when_spacy_model_load_overflows(monkeypatch):
+    def load_model(_model_name):
+        raise OverflowError("tokenizer data is incompatible")
+
+    monkeypatch.setitem(sys.modules, "spacy", SimpleNamespace(load=load_model))
+    _load_nlp.cache_clear()
+    try:
+        detections = NERDetector().detect("John Doe signed the agreement.")
+    finally:
+        _load_nlp.cache_clear()
+
     assert any(item["type"] == "PERSON" for item in detections)
 
 

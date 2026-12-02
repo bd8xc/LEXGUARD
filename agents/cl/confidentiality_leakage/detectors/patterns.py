@@ -22,7 +22,7 @@ PATTERNS = {
     "SWIFT": re.compile(r"(?i)(?<![A-Z0-9])(?:swift|bic)(?:\s+code)?\s*[:#=-]?\s*[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?(?![A-Z0-9])|(?<![A-Z0-9])[A-Z]{4}[A-Z]{2}(?=[A-Z0-9]*\d)[A-Z0-9]{2}(?:[A-Z0-9]{3})?(?![A-Z0-9])"),
     "CREDIT_CARD": re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"),
     "UPI_ID": re.compile(r"\b[A-Za-z0-9._-]{2,}@[A-Za-z][A-Za-z0-9.-]{1,}\b"),
-    "ORG": re.compile(r"\b(?:[A-Z][A-Za-z&.-]*\s+){1,8}(?:PRIVATE LIMITED|PVT\.?\s+LTD\.?|LIMITED|CORPORATION|CORP\.?)\b"),
+    "ORG": re.compile(r"\b(?:[A-Z][A-Za-z&.-]*\s+){1,8}(?:PRIVATE LIMITED|PVT\.?\s+LTD\.?|LIMITED|CORPORATION|CORP\.?)\b", re.IGNORECASE),
     "IP_ADDRESS": re.compile(r"(?<!\d)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\d)"),
     "MAC_ADDRESS": re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b"),
     "POSTAL_CODE": re.compile(r"\b[1-9][0-9]{5}\b"),

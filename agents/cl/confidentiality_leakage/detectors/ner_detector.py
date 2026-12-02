@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import logging
 import re
 from typing import Any
 
 from .dictionaries import ENTITY_NON_PERSON_TERMS, ENTITY_PLACEHOLDERS, ENTITY_ROLE_TERMS, LEGAL_BOILERPLATE
 from .patterns import PATTERNS
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED = {"PERSON", "ORG", "GPE", "LOC", "MONEY", "DATE"}
 _PLACEHOLDER = re.compile(r"^[A-Z]{2,5}$")
@@ -23,6 +26,9 @@ def _load_nlp():
     try:
         return spacy.load("en_core_web_sm")
     except OSError:  # The deterministic detectors and narrow regex NER remain usable.
+        return None
+    except OverflowError as exc:
+        logger.warning("spaCy NER model could not load its tokenizer (%s); using regex NER fallback.", exc)
         return None
 
 

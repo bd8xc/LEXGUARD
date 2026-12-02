@@ -228,6 +228,14 @@ function reviewInit() {
   const form = $("#review-form");
   if (!form) return;
   const area = $("#contract-text");
+  const entityField = $('input[name="additional_entities"]', form)?.closest(".field");
+  if (entityField) {
+    entityField.after(node(
+      "p",
+      "field-explainer",
+      "COI searches existing Neo4j records only. The contract is not added to the graph automatically, so names must already be indexed."
+    ));
+  }
   area.addEventListener("input", () => $("#char-count").textContent = area.value.length.toLocaleString() + " characters");
   setupExtraction("#review-file", "#contract-text");
   setupOptionalRanges(form);
@@ -235,8 +243,34 @@ function reviewInit() {
     $("#review-file")._cancelExtraction();
     area.value = exampleContract;
     area.dispatchEvent(new Event("input"));
-    $("#upload-status").textContent = "Synthetic example loaded. You can edit the text before analysis.";
-    for (const [key, value] of Object.entries({ client_entity: "Alpha Org", counterparty_entity: "Alpha Labs" })) form.elements.namedItem(key).value = value;
+    $("#upload-status").textContent = "Synthetic example loaded with demo-only graph parties and LE inputs. Replace these values for a real review.";
+    for (const [key, value] of Object.entries({ client_entity: "Alpha Corp", counterparty_entity: "Theta Capital", deal_size: "500000" })) {
+      form.elements.namedItem(key).value = value;
+    }
+    for (const [name, value] of Object.entries({
+      jurisdiction_risk: "5",
+      governing_law_clarity: "4",
+      clause_deviation_score: "0.35"
+    })) {
+      const range = form.elements.namedItem(name);
+      range.value = value;
+      range.disabled = false;
+      range.dataset.set = "true";
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+      const toggle = form.querySelector('[aria-controls="' + range.id + '"]');
+      toggle.setAttribute("aria-pressed", "true");
+      toggle.textContent = "Clear";
+    }
+    for (const [name, value] of Object.entries({
+      liability_cap: "1",
+      auto_renewal: "1",
+      indemnification_clause: "1",
+      dispute_history: "0"
+    })) {
+      const radio = form.querySelector('input[type="radio"][name="' + name + '"][value="' + value + '"]');
+      radio.checked = true;
+      radio.dispatchEvent(new Event("change", { bubbles: true }));
+    }
   });
   let step = 1;
   const panels = $$(".step-panel", form), back = $("#prev-step"), next = $("#next-step"), submit = $("#review-submit");
@@ -354,6 +388,9 @@ function renderCoi(coi) {
   metric(metrics, "SEVERITY", report.severity);
   article.append(metrics);
   if (value.reason) article.append(node("p", "", value.reason));
+  if (report.skipped_reason) article.append(node("p", "", "Graph check: " + report.skipped_reason.replaceAll("_", " ")));
+  const unresolved = list(report.unresolved_entities);
+  if (unresolved.length) article.append(node("p", "", "Names not found in Neo4j: " + unresolved.join(", ")));
   if (value.method) article.append(node("p", "", value.method));
   const findings = list(report.findings);
   if (findings.length) details(article, "Graph findings (" + findings.length + ")", findings.map(item =>
